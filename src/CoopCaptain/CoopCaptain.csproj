@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Version>0.5.22</Version>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <GameRoot>$(MSBuildThisFileDirectory)..\..\..\</GameRoot>
+    <Managed>$(GameRoot)Captain of Industry_Data\Managed</Managed>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
+    <TargetPlatformSdkPath>$(MSBuildThisFileDirectory)</TargetPlatformSdkPath>
+    <TargetPlatformDisplayName>Windows</TargetPlatformDisplayName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="0Harmony"><HintPath>..\..\tools\BepInEx-5.4.23.5\BepInEx\core\0Harmony.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Facepunch.Steamworks.Win64"><HintPath>$(Managed)\Facepunch.Steamworks.Win64.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="$(Managed)\Mafi*.dll" Private="false" />
+    <Reference Include="$(Managed)\UnityEngine*.dll" Private="false" />
+    <Reference Include="$(Managed)\netstandard.dll" Private="false" />
+  </ItemGroup>
+</Project>

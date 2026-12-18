@@ -1,0 +1,16 @@
+﻿{
+  "id": "CoopFoundry",
+  "version": "0.7.17",
+  "display_name": "CoopFoundry Multiplayer",
+  "description_short": "Co-op for two to eight captains on one island: Steam invitations and relay, direct IP/LAN, automatic save transfer, joining a game in progress, and synchronization that repairs itself.",
+  "description_long": "One island, up to eight captains. CoopFoundry brings cooperative multiplayer to Captain of Industry. The host picks a save, says how many players the island will hold, and invites friends through the Steam overlay; each one receives the island automatically and is building a minute later. No port to open, no session code, no server to rent. Direct IP and LAN connections are available too, and carry the save far faster than Steam's relay does. Every machine runs the same simulation in lockstep, each player keeping their own camera and tools, and everything anyone builds appears for everyone in the same order. Building, demolition, conveyors and pipes, vehicles, terrain designations, research and storage settings are all shared, with pause and game speed controlled by the host, and autosaving performed by every machine at the same instant so that saving can never be what pulls them apart. Somebody who disconnects can come back, and a player can join a game already under way: they are handed the world as it stands and replay what they missed while everybody else keeps playing. If one player's game does drift from the host's, that player alone is put right - the others are not interrupted. Press F9 to point at whatever you are looking at, and everyone else gets a marker with a button to go and see it. Includes encrypted sessions, LAN discovery, reconnection, manual checkpoints, latency display, in-game chat, and a French/English interface. Captain of Industry 0.8.8 is the tested version; other versions show a warning but may connect. Every player needs the same CoopFoundry version and the same DLC files. Other gameplay mods are not supported yet, and an unattended dedicated host is being worked on but is not ready.",
+  "primary_dlls": [
+    "0Harmony.dll",
+    "CoopCaptain.dll"
+  ],
+  "min_game_version": "0.8.8",
+  "non_locking_dll_load": false,
+  "can_add_to_saved_game": true,
+  "can_remove_from_saved_game": true,
+  "primary_mod_class_name": "CoopCaptainMod"
+}

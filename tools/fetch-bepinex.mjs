@@ -1,0 +1,18 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+const here=dirname(fileURLToPath(import.meta.url));
+const url='https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.5/BepInEx_win_x64_5.4.23.5.zip';
+const expected='82f9878551030f54657792c0740d9d51a09500eeae1fba21106b0c441e6732c4';
+const response=await fetch(url);
+if(!response.ok)throw Error(`Download failed: ${response.status}`);
+const bytes=Buffer.from(await response.arrayBuffer());
+if(createHash('sha256').update(bytes).digest('hex')!==expected)throw Error('BepInEx SHA-256 mismatch');
+await mkdir(here,{recursive:true});
+const archive=join(here,'BepInEx_win_x64_5.4.23.5.zip');
+await writeFile(archive,bytes);
+const quote=s=>"'"+s.replaceAll("'","''")+"'";
+execFileSync('powershell.exe',['-NoProfile','-Command',`Expand-Archive -LiteralPath ${quote(archive)} -DestinationPath ${quote(join(here,'BepInEx-5.4.23.5'))} -Force`],{stdio:'inherit',windowsHide:true});
+console.log('BepInEx 5.4.23.5 verified and extracted.');

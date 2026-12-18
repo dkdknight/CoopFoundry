@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework><OutputType>Exe</OutputType><LangVersion>latest</LangVersion>
+    <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
+    <TargetPlatformSdkPath>$(MSBuildThisFileDirectory)</TargetPlatformSdkPath>
+    <TargetPlatformDisplayName>Windows</TargetPlatformDisplayName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../src/CoopCaptain/Wire.cs" Link="Wire.cs" />
+    <Compile Include="../src/CoopCaptain/Link.cs" Link="Link.cs" />
+    <Compile Include="../src/CoopCaptain/DirectInvite.cs" Link="DirectInvite.cs" />
+    <Compile Include="../src/CoopCaptain/LanDiscovery.cs" Link="LanDiscovery.cs" />
+  </ItemGroup>
+</Project>

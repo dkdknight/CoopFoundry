@@ -1,0 +1,40 @@
+# Liste blanche : rien n'est publié sauf ce qui est autorisé ci-dessous.
+# Ne jamais publier research/ (code du jeu décompilé), logs/, sessions/,
+# local-secondary-data/, artifacts/ ni les notes internes.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/NuGet.Config
+!/language.txt
+!/build.ps1
+!/build-server.ps1
+!/build-installer.ps1
+!/package.ps1
+!/package-hub.ps1
+!/package-server.ps1
+!/src/
+!/tests/
+!/publishing/
+!/tools/
+
+# Notes internes
+/src/Server/SERVER-HANDOFF.md
+
+# Outils : seuls les scripts sont publiés
+/tools/*
+!/tools/fetch-bepinex.mjs
+!/tools/test-server-e2e.ps1
+!/tools/_e2e-mods.ps1
+!/tools/harmony-pardeike/
+/tools/harmony-pardeike/*
+!/tools/harmony-pardeike/README.txt
+
+# Fichiers de compilation
+**/bin/
+**/obj/
+*.rsp
+*.dll
+*.exe
+*.pdb
+*.zip
