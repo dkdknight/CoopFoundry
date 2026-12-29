@@ -73,8 +73,10 @@ namespace CoopCaptain
             public byte[] Hash;
             /// <summary>Last command identifier accepted from them, so none is replayed.</summary>
             public long CommandId;
-            public bool AwaitingAck;
-            public DateTime FrameSentAt;
+            public readonly Queue<(long EndFrame,DateTime SentAtUtc)> PendingAcks=new Queue<(long,DateTime)>();
+            public bool AwaitingAck=>PendingAcks.Count>0;
+            public DateTime OldestPendingSentAtUtc=>PendingAcks.Count>0?PendingAcks.Peek().SentAtUtc:DateTime.MaxValue;
+            public double OverheadMs;
             public bool Started;
             /// <summary>The next frame this player still has to be sent.</summary>
             public long NextFrame;
@@ -144,7 +146,7 @@ namespace CoopCaptain
         public bool SmoothPace=true;
         /// <summary>Joining side: the highest speed the host accepts from players, 0 when it accepts none.</summary>
         public int HostSpeedLimit {get;private set;}
-        DateTime lastSpeedRequest;
+        DateTime lastSpeedRequest,lastPauseRequest;
         bool startRequested;
         int lastAnnouncedPlayers=-1;
 
@@ -183,6 +185,60 @@ namespace CoopCaptain
         {var list=new List<string>();foreach(var x in items)list.Add(text(x));return list.ToArray();}
 
         bool awaitingAck{get{foreach(var p in peerStates.Values)if(p.AwaitingAck)return true;return false;}}
+        int MaxPeerInFlight
+        {
+            get
+            {
+                int max=0;
+                foreach(var p in peerStates.Values)
+                    if(p.InStep&&p.PendingAcks.Count>max)max=p.PendingAcks.Count;
+                return max;
+            }
+        }
+
+        sealed class HostFrameSnapshot
+        {
+            public long FirstFrame,EndFrame;
+            public int Steps,Step,EntityCount;
+            public long VehicleFingerprint,PathFindingFingerprint,VehicleMotionFingerprint,VehicleIntentFingerprint;
+            public int PfQueue,PfBudget,RecomputedChunks;
+            public byte[] Hash;
+            public int DigestEntityCount;
+            public long TerrainCombined;
+            public double SentAtMs,StepIntervalMs;
+            public GameBridge.FrameCommandResults CommandResults;
+        }
+
+        readonly System.Diagnostics.Stopwatch clock=System.Diagnostics.Stopwatch.StartNew();
+        double NowMs=>clock.Elapsed.TotalMilliseconds;
+        readonly List<HostFrameSnapshot> verificationHistory=new List<HostFrameSnapshot>(128);
+        readonly Queue<(int PeerId,byte[] Data)> deferredAcks=new Queue<(int,byte[])>();
+        long lastSentEndFrame;
+        bool drainingForVehicleTable;
+        int pendingVehicleTablePeerId;
+        double vehicleTableSentAtMs,clientBufferWaitSinceMs,pipelineStallStartedAtMs,lastPipelineStallLogAtMs;
+        bool hostStreamActive,clientStreamActive,isCatchingUp,digestIntervalMismatchLogged;
+        int queuedSteps;
+        double hostNextStepAtMs,playingNextStepAtMs,hostFrameSentAtMs,hostFrameStepIntervalMs;
+
+        HostFrameSnapshot FindSnapshot(long endFrame)
+        {
+            for(int i=verificationHistory.Count-1;i>=0;i--)
+                if(verificationHistory[i].EndFrame==endFrame)return verificationHistory[i];
+            return null;
+        }
+
+        void ResetPacingState(bool keepFrame)
+        {
+            incomingFrames.Clear();queuedSteps=0;playing=false;hostStepsLeft=0;
+            isCatchingUp=false;catchingUpAnnounced=false;
+            hostStreamActive=false;clientStreamActive=false;drainingForVehicleTable=false;
+            digestIntervalMismatchLogged=false;
+            pendingVehicleTablePeerId=0;vehicleTableSentAtMs=0;clientBufferWaitSinceMs=0;
+            pipelineStallStartedAtMs=0;
+            verificationHistory.Clear();deferredAcks.Clear();
+            lastSentEndFrame=keepFrame?Frame:0;
+        }
 
         /// <summary>
         /// Who this machine is in a command's <c>Owner</c> field. The host is nought and knows it
@@ -312,8 +368,8 @@ namespace CoopCaptain
         /// </summary>
         public int CatchUpTotal { get; private set; }
 
-        /// <summary>Whether this machine is replaying frames to reach everyone else's present.</summary>
-        public bool CatchingUp=>incomingFrames.Count>1;
+        /// <summary>Whether this machine is replaying a large backlog to reach everyone else's present.</summary>
+        public bool CatchingUp=>isCatchingUp;
 
         /// <summary>
         /// What to put on screen for this player right now, or null when nothing needs saying.
@@ -436,7 +492,7 @@ namespace CoopCaptain
             if(Main==null)throw new InvalidOperationException("Le menu principal n'est pas encore disponible.");
             if(host&&(!File.Exists(save)||!save.EndsWith(".save",StringComparison.OrdinalIgnoreCase)))throw new IOException("Choisissez une sauvegarde .save existante.");
             UsesSteam=false;failed=false;Running=false;Loading=false;Frame=0;Resyncs=0;automaticResyncs=0;matchingDigestStreak=0;pendingDigestMismatch=false;pendingDigestReason="";ClearPendingVehicleMismatch();LastDesyncReason="";Chat.Clear();epoch=1;hostPath=save;HoldingForLoad=false;
-            transferStarted=ownReady=rawMismatchReported=false;game=null;pending.Clear();incomingFrames.Clear();playing=false;hostStepsLeft=0;
+            transferStarted=ownReady=rawMismatchReported=false;game=null;pending.Clear();ResetPacingState(false);
             peerStates.Clear();snapshotOnNextFrame=false;pendingWorldPeers.Clear();
             resyncRequested=false;framesDroppedAfterResync=0;myOwner=(byte)(host?0:1);phaseSince=DateTime.UtcNow;
             resumeAfterLoad=true;
@@ -451,7 +507,7 @@ namespace CoopCaptain
             if(Main==null)throw new InvalidOperationException("Le menu principal n'est pas encore disponible.");
             if(host&&(!File.Exists(save)||!save.EndsWith(".save",StringComparison.OrdinalIgnoreCase)))throw new IOException("Choisissez une sauvegarde .save existante.");
             UsesSteam=true;failed=false;Running=false;Loading=false;Frame=0;Resyncs=0;automaticResyncs=0;matchingDigestStreak=0;pendingDigestMismatch=false;pendingDigestReason="";ClearPendingVehicleMismatch();LastDesyncReason="";Chat.Clear();epoch=1;hostPath=save;HoldingForLoad=false;
-            transferStarted=ownReady=rawMismatchReported=false;game=null;pending.Clear();incomingFrames.Clear();playing=false;hostStepsLeft=0;
+            transferStarted=ownReady=rawMismatchReported=false;game=null;pending.Clear();ResetPacingState(false);
             peerStates.Clear();snapshotOnNextFrame=false;pendingWorldPeers.Clear();
             resyncRequested=false;framesDroppedAfterResync=0;myOwner=(byte)(host?0:1);phaseSince=DateTime.UtcNow;resumeAfterLoad=true;
             ReleasePreviousConnection();
@@ -499,7 +555,7 @@ namespace CoopCaptain
             Link=new Link(asHost){Trace=log,MaxPeers=Math.Max(1,MaxPlayers-1)};receiver=new SaveReceiver(cache);
             failed=false;Running=false;Loading=false;Frame=0;Resyncs=0;automaticResyncs=0;matchingDigestStreak=0;
             pendingDigestMismatch=false;pendingDigestReason="";ClearPendingVehicleMismatch();LastDesyncReason="";epoch=1;
-            transferStarted=ownReady=rawMismatchReported=false;pending.Clear();incomingFrames.Clear();playing=false;hostStepsLeft=0;
+            transferStarted=ownReady=rawMismatchReported=false;pending.Clear();ResetPacingState(false);
             peerStates.Clear();snapshotOnNextFrame=false;pendingWorldPeers.Clear();
             resyncRequested=false;framesDroppedAfterResync=0;myOwner=(byte)(asHost?0:1);frameHash=null;lastResyncAt=DateTime.MinValue;phaseSince=DateTime.UtcNow;
         }
@@ -590,8 +646,12 @@ namespace CoopCaptain
                     foreach(var peer in ActivePeers)
                     {
                         Link.SendTo(peer.Id,Kind.Start,Wire.Pack(w=>{w.Write(epoch);w.Write(peer.Owner);w.Write((byte)Math.Max(0,Math.Min(255,PlayerSpeedLimit)));}));
-                        peer.Started=true;peer.NextFrame=Frame+1;peer.InStep=true;
+                        peer.Started=true;peer.NextFrame=Frame+1;peer.InStep=true;peer.PendingAcks.Clear();
                     }
+                    lastSentEndFrame=Frame;
+                    verificationHistory.Clear();deferredAcks.Clear();
+                    hostStreamActive=false;drainingForVehicleTable=false;
+                    frameOverheadMs=(Link!=null&&Link.LatencyMs>0)?Link.LatencyMs+35.0:80.0;
                     Running=true;Status=Text.T("Partie coopérative — hôte de référence","Co-op game — host is the reference");
                     log($"Partie lancée avec {peerStates.Count} joueur(s) : "
                         +string.Join(", ",Map(ActivePeers,x=>$"joueur {x.Id} (propriétaire {x.Owner})")));
@@ -615,7 +675,7 @@ namespace CoopCaptain
                 if(Host&&peerStates.Count==0&&!Running)phaseSince=DateTime.UtcNow;
                 if(!failed&&DateTime.UtcNow-phaseSince>TimeSpan.FromMinutes(5)&&!Running)
                     throw new TimeoutException("Chargement ou synchronisation sans réponse depuis cinq minutes.");
-                var silent=FirstOrNull(ActivePeers,x=>x.AwaitingAck&&DateTime.UtcNow-x.FrameSentAt>TimeSpan.FromSeconds(30));
+                var silent=FirstOrNull(ActivePeers,x=>x.AwaitingAck&&DateTime.UtcNow-x.OldestPendingSentAtUtc>TimeSpan.FromSeconds(30));
                 if(silent!=null)
                     throw new TimeoutException($"Le joueur {silent.Id} ne confirme plus la simulation.");
             }
@@ -724,7 +784,7 @@ namespace CoopCaptain
         /// </summary>
         void SendWorldTo(PeerState peer,string why)
         {
-            peer.Ready=false;peer.Started=false;peer.AwaitingAck=false;peer.InStep=false;
+            peer.Ready=false;peer.Started=false;peer.PendingAcks.Clear();peer.InStep=false;
             peer.CommandId=0;peer.WaitReported=false;peer.CatchUpAcks=0;
             if(!pendingWorldPeers.Contains(peer))pendingWorldPeers.Add(peer);
             pendingWorldWhy=why;
@@ -803,7 +863,7 @@ namespace CoopCaptain
                         Resyncs=checked((int)(epoch-1));
                         // Everything about the old world goes, including where its frames had got
                         // to: the save that is arriving decides what frame comes next.
-                        Running=false;Loading=true;ownReady=false;incomingFrames.Clear();playing=false;hostStepsLeft=0;pending.Clear();
+                        Running=false;Loading=true;ownReady=false;pending.Clear();ResetPacingState(false);
                         LastQueuedFrame=0;catchingUpAnnounced=false;resyncRequested=false;
                         pendingLoadFrame=r.ReadInt64();
                         receiver.Begin(r.ReadInt64(),Wire.Exact(r.BaseStream,32));phaseSince=DateTime.UtcNow;
@@ -919,197 +979,12 @@ namespace CoopCaptain
                             $"A simulation step was lost or repeated (frame {frame} received, {expected} expected)."));
                         incomingFrames.Enqueue(new IncomingFrame{Frame=frame,Step=step,Steps=steps,
                             PathFinderId=hostPathFinderId,SaveNow=saveNow,Commands=Command.Read(r)});
+                        queuedSteps+=steps;
                         LastQueuedFrame=frame+steps-1;
                         break;
                     case Kind.Ack:
-                        Require(Host,Text.T("Le client ne peut pas arbitrer la simulation.","The joining player cannot arbitrate the simulation."));
-                        long ackEpoch=r.ReadInt64();long ackFrame=r.ReadInt64();
-                        // A recovery clears Running and awaitingAck, but the client has usually
-                        // already sent its acknowledgement for the frame that was in flight. That
-                        // message describes a world which no longer exists: it is dropped, not
-                        // treated as a protocol violation, which used to kill the session outright
-                        // every time a recovery happened to coincide with one.
-                        if(ackEpoch<epoch)return;
-                        FinishHostSteps();
-                        var acking=StateOf(peerId);
-                        Require(ackEpoch==epoch&&Running,Text.T("Accusé de réception inattendu.","Unexpected acknowledgement."));
-                        Require(ackFrame<=Frame,Text.T("Accusé d'une trame à venir.","Acknowledgement for a frame yet to come."));
-                        // Somebody catching up answers for the frames they are working through, one
-                        // by one, not for the frame the host has just produced. Those answers cannot
-                        // be weighed against anything: by the time the host is at frame 725 it no
-                        // longer holds what frame 337 produced. They are counted and let go, and
-                        // verification resumes of its own accord the moment they are in step. This
-                        // used to end the session outright — a player being put right, or arriving
-                        // late, killed the game for everyone as soon as they played their first
-                        // recovered frame.
-                        // Their own report that they have reached the present. Only after this does
-                        // the host start waiting on them again.
-                        if(!acking.InStep&&ackFrame>=Frame)
-                        {
-                            acking.InStep=true;
-                            log($"Joueur {peerId} est revenu au présent (trame {ackFrame}) ; "
-                                +"il participe de nouveau au contrôle.");
-                        }
-                        if(!acking.AwaitingAck||ackFrame!=Frame)
-                        {
-                            acking.CatchUpAcks++;
-                            if(acking.CatchUpAcks==1||acking.CatchUpAcks%100==0)
-                                log($"Joueur {peerId} : accusé de la trame {ackFrame} pendant son rattrapage "
-                                    +$"(l'hôte est à la trame {Frame}) ; non vérifié. "
-                                    +$"Total {acking.CatchUpAcks} pour ce joueur.");
-                            return;
-                        }
-                        if(acking.CatchUpAcks>0)
-                        {
-                            log($"Joueur {peerId} : rattrapage terminé, vérification reprise à la trame "
-                                +$"{Frame} après {acking.CatchUpAcks} accusé(s) non vérifié(s).");
-                            acking.CatchUpAcks=0;
-                        }
-                        // The results are kept until everyone has been weighed against them; the
-                        // last answer of the frame is the one that lets them go.
-                        acking.AwaitingAck=false;
-                        bool lastAnswer=!awaitingAck;
-                        var commandMismatch=game.CompareLastResults(r,lastAnswer);
-                        if(lastAnswer)game.ForgetComparedResults();
-                        int ackStep=r.ReadInt32();int ackEntities=r.ReadInt32();long ackVehicles=r.ReadInt64();long ackPathFinding=r.ReadInt64();
-                        long ackMotion=r.ReadInt64();long ackIntent=r.ReadInt64();
-                        int ackQueue=r.ReadInt32();int ackBudget=r.ReadInt32();int ackChunks=r.ReadInt32();bool hashed=r.ReadBoolean();byte[] digest=hashed?Wire.Exact(r.BaseStream,32):null;
-                        int peerEntityCount=hashed?r.ReadInt32():0;
-                        long peerTerrain=hashed?r.ReadInt64():0;
-                        Require(hashed==(frameHash!=null),Text.T("Contrôle d'intégrité manquant.","Missing integrity check."));
-                        if(commandMismatch!=null)RecoverPeer(peerId,$"Joueur {peerId} : "+commandMismatch);
-                        else if(ackStep!=game.Step)RecoverPeer(peerId,$"Pas différents : hôte {game.Step}, joueur {peerId} {ackStep}.");
-                        // A command can report the same result on both peers and still create a
-                        // different number of entities — a conveyor that joins an existing transport
-                        // on one side and starts a new one on the other returns the same id either
-                        // way. Counting entities every frame names the frame it happened on.
-                        else if(ackEntities!=frameEntityCount)
-                        {
-                            var reason=$"Nombre d'entités différent à la trame {Frame} (pas {game.Step}) : hôte {frameEntityCount}, client {ackEntities}. "
-                                +DescribeBudgets(ackQueue,ackBudget,ackChunks);
-                            LastDesyncReason=reason;
-                            CaptureDiagnostics();
-                            RecoverPeer(peerId,reason);
-                        }
-                        else if(ackVehicles!=frameVehicleFingerprint)
-                        {
-                            var reason=$"Véhicules différents à la trame {Frame} (pas {game.Step}) : "
-                                +$"hôte {unchecked((ulong)frameVehicleFingerprint):X16}, client {unchecked((ulong)ackVehicles):X16}. "
-                                +DescribeBudgets(ackQueue,ackBudget,ackChunks);
-                            LastDesyncReason=reason;
-                            // Recorded on the first frame it appears, before anything is given a
-                            // chance to settle, so the snapshots still describe the divergence
-                            // itself rather than whatever it turned into a hundred frames later.
-                            CaptureDiagnostics();
-                            if(!pendingVehicleMismatch)
-                            {
-                                pendingVehicleMismatch=true;pendingVehicleReason=reason;pendingVehicleSinceFrame=Frame;
-                                log("Écart de véhicule détecté ; "+VehicleGraceFrames+" trames accordées avant reprise : "+reason);
-                            }
-                            else if(Frame-pendingVehicleSinceFrame>=VehicleGraceFrames&&!awaitingVehicleTable)
-                            {
-                                // The hash says the two differ. Before replacing a player's world,
-                                // ask by how much: that answer is what decides whether this is a
-                                // simulation that has parted company or two peers a fraction of a
-                                // step apart, and the hash cannot tell them apart.
-                                awaitingVehicleTable=true;vehicleTablesRequested++;vehicleTableRequestedAtFrame=Frame;
-                                pendingVehicleReason+=$" Toujours présent {Frame-pendingVehicleSinceFrame} trames plus tard : "+reason;
-                                Link.Send(Kind.VehicleTableRequest,Wire.Pack(w=>{w.Write(epoch);w.Write(Frame);}));
-                            }
-                        }
-                        else if(ackIntent!=frameVehicleIntentFingerprint&&!pendingVehicleMismatch)
-                        {
-                            // The one measurement that can still settle where this starts. Intent is
-                            // unsmoothed, so a difference here is a real difference of decision and
-                            // must precede any difference of motion. If these lines show up on their
-                            // own, the two peers are picking different destinations and the steering
-                            // difference is only its shadow; if they only ever appear alongside a
-                            // motion report, the drivers are drifting while both peers still agree
-                            // on where every vehicle is going, and the cause is inside the driver.
-                            if(++intentReports<=10||intentReports%100==0)
-                                log($"Intentions de conduite différentes à la trame {Frame} (pas {game.Step}) : "
-                                    +$"hôte {unchecked((ulong)frameVehicleIntentFingerprint):X16}, client {unchecked((ulong)ackIntent):X16} ; "
-                                    +$"mouvement {(ackMotion!=frameVehicleMotionFingerprint?"différent aussi":"identique")}, "
-                                    +$"positions identiques. Aucune reprise. Occurrences {intentReports}. "
-                                    +DescribeBudgets(ackQueue,ackBudget,ackChunks)
-                                    +$" Hôte : {game.DescribePathFinding()}");
-                            CaptureDiagnostics();
-                        }
-                        else if(ackMotion!=frameVehicleMotionFingerprint&&!pendingVehicleMismatch)
-                        {
-                            // Speed and steering only, with every position, heading and load in
-                            // agreement. Both are ramped towards their requested value a step at a
-                            // time, so one differing request leaves a difference that takes many
-                            // steps to ramp out even once the peers agree again. Watched, not acted
-                            // upon: a difference that matters moves a vehicle, and that is caught by
-                            // the fingerprint above.
-                            if(++motionPhaseReports<=10||motionPhaseReports%200==0)
-                                log($"Conduite déphasée à la trame {Frame} (pas {game.Step}) : "
-                                    +$"hôte {unchecked((ulong)frameVehicleMotionFingerprint):X16}, client {unchecked((ulong)ackMotion):X16} ; "
-                                    +$"positions, caps et intentions identiques. Aucune reprise. Occurrences {motionPhaseReports}.");
-                            if(motionPhaseReports==1)CaptureDiagnostics();
-                        }
-                        else if(ackPathFinding!=framePathFindingFingerprint&&!pendingVehicleMismatch)
-                        {
-                            // Reported, never acted upon: the pathfinder is simply one cycle behind
-                            // on one side and catches up by itself. Logged sparsely so that a
-                            // session that starts diverging for real can still be told apart.
-                            if(++pathFindingPhaseReports<=5||pathFindingPhaseReports%200==0)
-                                log($"Pathfinder déphasé à la trame {Frame} (pas {game.Step}), véhicules identiques ; "
-                                    +$"aucune reprise. Occurrences {pathFindingPhaseReports}. "
-                                    +DescribeBudgets(ackQueue,ackBudget,ackChunks)
-                                    +$" Hôte : {game.DescribePathFinding()}");
-                        }
-                        else if(awaitingVehicleTable&&Frame-vehicleTableRequestedAtFrame>=VehicleTableTimeoutFrames)
-                        {
-                            softDivergencesConfirmed++;
-                            var unanswered=pendingVehicleReason;
-                            awaitingVehicleTable=false;vehicleTableRequestedAtFrame=-1;
-                            ClearPendingVehicleMismatch();
-                            Resynchronize(unanswered+$" Relevé de véhicules sans réponse après "
-                                +$"{VehicleTableTimeoutFrames} trames ; rechargement.",true);
-                        }
-                        else if(pendingVehicleMismatch&&!awaitingVehicleTable)
-                        {
-                            softDivergencesHealed++;
-                            log($"L'écart de véhicule s'est résorbé seul après {Frame-pendingVehicleSinceFrame} trame(s) ; "
-                                +$"aucune reprise. Total résorbés {softDivergencesHealed}, confirmés {softDivergencesConfirmed}.");
-                            ClearPendingVehicleMismatch();
-                        }
-                        else if(hashed&&!Wire.Equal(digest,frameHash))
-                        {
-                            var reason=DescribeDigestDifference(digest);
-                            LastDesyncReason=reason;
-                            CaptureDiagnostics();
-                            bool structuralMismatch=peerEntityCount!=game.LastDigestEntityCount||peerTerrain!=unchecked((long)game.LastTerrainFingerprint.Combined);
-                            if(structuralMismatch)
-                            {
-                                reason+=$" Client : {peerEntityCount} entités, terrain {unchecked((ulong)peerTerrain):X16}.";
-                                pendingDigestMismatch=false;pendingDigestReason="";Resynchronize(reason,true);
-                            }
-                            else if(pendingDigestMismatch)
-                            {
-                                var confirmed=pendingDigestReason+" Confirmation au contrôle suivant : "+reason;
-                                pendingDigestMismatch=false;pendingDigestReason="";Resynchronize(confirmed,true);
-                            }
-                            else
-                            {
-                                pendingDigestMismatch=true;pendingDigestReason=reason;
-                                log("Écart d'état isolé détecté ; confirmation attendue au prochain contrôle avant reprise : "+reason);
-                            }
-                        }
-                        else if(hashed)
-                        {
-                            if(pendingDigestMismatch)log("L'écart d'état précédent était transitoire ; reprise évitée après un contrôle concordant.");
-                            pendingDigestMismatch=false;pendingDigestReason="";
-                            if(++matchingDigestStreak>=5&&automaticResyncs>0)
-                            {
-                                automaticResyncs=0;matchingDigestStreak=0;
-                                log("La fenêtre de stabilité est rétablie ; le compteur de reprises automatiques est remis à zéro.");
-                            }
-                            log($"Contrôle concordant : époque {epoch}, trame {Frame}, pas {game.Step}, empreinte {ShortHash(frameHash)}.");
-                        }
-                        break;
+                        HandleAck(peerId,data,true);
+                        return;
                     case Kind.Resync:
                         Require(Host,Text.T("Seul l'hôte arbitre une resynchronisation.","Only the host arbitrates a recovery."));
                         long resyncEpoch=r.ReadInt64();
@@ -1150,6 +1025,29 @@ namespace CoopCaptain
                             ShowMarker(from,mx,my);
                         }
                         break;
+                    case Kind.Cursor:
+                        // Purely cosmetic: live terrain cursor of another player. Dropped silently
+                        // on any error or back-pressure, never touches simulation state.
+                        try
+                        {
+                            byte from=r.ReadByte();
+                            float cx=r.ReadSingle(),cy=r.ReadSingle(),cz=r.ReadSingle();
+                            string cname=r.ReadString();
+                            Wire.End(r);
+                            if(float.IsNaN(cx)||float.IsNaN(cy)||float.IsNaN(cz)
+                                ||float.IsInfinity(cx)||float.IsInfinity(cy)||float.IsInfinity(cz))break;
+                            cname=CleanCursorName(cname,from);
+                            if(Host)
+                            {
+                                var relay=Wire.Pack(w=>{w.Write(from);w.Write(cx);w.Write(cy);w.Write(cz);w.Write(cname);});
+                                foreach(var other in ActivePeers)
+                                    if(other.Id!=peerId)
+                                        Link.TrySend(other.Id,Kind.Cursor,relay);
+                            }
+                            if(from!=myOwner)UpdateRemoteCursor(from,cx,cy,cz,cname);
+                        }
+                        catch{}
+                        break;
                     case Kind.Goodbye:Fail("Le joueur a quitté la session.");break;
                     case Kind.Chat:
                         Require(data.Length<=1024,Text.T("Message de discussion trop long.","Chat message too long."));
@@ -1174,6 +1072,230 @@ namespace CoopCaptain
                     default:throw new InvalidDataException("Message interdit dans cet état.");
                 }
                 Wire.End(r);
+            }
+        }
+
+        void DrainDeferredAcks()
+        {
+            while(deferredAcks.Count>0&&Running&&!failed)
+            {
+                var item=deferredAcks.Dequeue();
+                HandleAck(item.PeerId,item.Data,false);
+            }
+        }
+
+        void TrimVerificationHistory()
+        {
+            if(verificationHistory.Count==0)return;
+            long minNeeded=lastSentEndFrame;
+            foreach(var p in peerStates.Values)
+                if(p.InStep&&p.PendingAcks.Count>0)
+                {
+                    long f=p.PendingAcks.Peek().EndFrame;
+                    if(f<minNeeded)minNeeded=f;
+                }
+            int drop=0;
+            while(drop<verificationHistory.Count&&verificationHistory[drop].EndFrame<minNeeded)drop++;
+            int excess=verificationHistory.Count-drop-128;
+            if(excess>0)drop+=excess;
+            if(drop>0)verificationHistory.RemoveRange(0,drop);
+        }
+
+        void HandleAck(int peerId,byte[] data,bool allowDefer)
+        {
+            Require(Host,Text.T("Seul l'hôte valide une confirmation.","Only the host verifies an acknowledgement."));
+            using(var r=new BinaryReader(new MemoryStream(data,false)))
+            {
+                long ackEpoch=r.ReadInt64();long ackFrame=r.ReadInt64();
+                // An ack from a previous epoch can still be in flight when the host
+                // triggers a resynchronization; it is stale, not a protocol error.
+                if(ackEpoch<epoch)return;
+                Require(ackEpoch==epoch&&Running,Text.T("Confirmation inattendue.","Unexpected acknowledgement."));
+                var ackPeer=StateOf(peerId);
+                if(!ackPeer.InStep)
+                {
+                    if(ackFrame<lastSentEndFrame)
+                    {
+                        ackPeer.CatchUpAcks++;
+                        if(ackPeer.CatchUpAcks==1||ackPeer.CatchUpAcks%100==0)
+                            log($"Joueur {peerId} rattrape : confirmation de la trame {ackFrame} "
+                                +$"(hôte à {lastSentEndFrame}, {ackPeer.CatchUpAcks} confirmation(s) passées).");
+                        return;
+                    }
+                    Require(ackFrame<=lastSentEndFrame,
+                        Text.T($"Confirmation en avance (trame {ackFrame}, dernière {lastSentEndFrame}).",
+                            $"Acknowledgement ahead of host (frame {ackFrame}, latest {lastSentEndFrame})."));
+                    ackPeer.InStep=true;
+                    ackPeer.PendingAcks.Clear();
+                    log($"Joueur {peerId} revenu dans le présent à la trame {ackFrame} "
+                        +$"(après {ackPeer.CatchUpAcks} confirmation(s) de rattrapage) ; "
+                        +"ses confirmations sont de nouveau vérifiées.");
+                    ackPeer.CatchUpAcks=0;
+                }
+
+                var snap=FindSnapshot(ackFrame);
+                if(snap==null)
+                {
+                    if(allowDefer&&hostStepsLeft>0&&ackFrame==hostFirstFrame+hostFrameSteps-1)
+                    {
+                        deferredAcks.Enqueue((peerId,data));
+                        return;
+                    }
+                    Require(false,Text.T($"Confirmation hors ordre (trame {ackFrame}, dernière {lastSentEndFrame}).",
+                        $"Out-of-order acknowledgement (frame {ackFrame}, latest {lastSentEndFrame})."));
+                }
+
+                if(ackPeer.PendingAcks.Count>0)
+                {
+                    var expected=ackPeer.PendingAcks.Peek();
+                    Require(expected.EndFrame==ackFrame,
+                        Text.T($"Confirmation hors ordre (trame {ackFrame}, attendue {expected.EndFrame}).",
+                            $"Out-of-order acknowledgement (frame {ackFrame}, expected {expected.EndFrame})."));
+                    ackPeer.PendingAcks.Dequeue();
+                }
+
+                // Measure per-peer round-trip overhead directly from this frame's send timestamp,
+                // so a fast peer never pulls down the pipeline budget needed by a slower peer.
+                double rttSample=NowMs-snap.SentAtMs;
+                if(rttSample>0&&rttSample<5000)
+                {
+                    framePeriodMs=framePeriodMs*0.8+rttSample*0.2;
+                    double overheadSample=Math.Max(0.0,rttSample-(Math.Max(1,snap.Steps)-1)*snap.StepIntervalMs);
+                    if(ackPeer.OverheadMs<=0)ackPeer.OverheadMs=overheadSample;
+                    else
+                    {
+                        double alpha=overheadSample>ackPeer.OverheadMs?0.35:0.15;
+                        ackPeer.OverheadMs=ackPeer.OverheadMs*(1.0-alpha)+overheadSample*alpha;
+                    }
+                    double worst=0;
+                    foreach(var p in peerStates.Values)
+                        if(p.InStep&&p.OverheadMs>worst)worst=p.OverheadMs;
+                    if(worst>0)frameOverheadMs=worst;
+                }
+
+                var resultMismatch=game.CompareFrameResults(r,snap.CommandResults);
+                int peerStep=r.ReadInt32();int peerEntities=r.ReadInt32();
+                long peerVehicles=r.ReadInt64();long peerPathFinding=r.ReadInt64();
+                long peerMotion=r.ReadInt64();long peerIntent=r.ReadInt64();
+                int peerPfQueue=r.ReadInt32();int peerPfBudget=r.ReadInt32();int peerRecomputed=r.ReadInt32();
+                bool hasHash=r.ReadBoolean();
+                byte[] peerHash=null;int peerDigestEntities=0;long peerTerrain=0;
+                if(hasHash)
+                {
+                    peerHash=Wire.Exact(r.BaseStream,32);
+                    peerDigestEntities=r.ReadInt32();
+                    peerTerrain=r.ReadInt64();
+                }
+                Wire.End(r);
+
+                if(resultMismatch!=null)
+                {
+                    CaptureDiagnostics();
+                    RecoverPeer(peerId,$"Résultat d'action différent à la trame {ackFrame} : {resultMismatch}");
+                    return;
+                }
+                if(peerStep!=snap.Step)
+                {
+                    CaptureDiagnostics();
+                    RecoverPeer(peerId,$"Pas de simulation différent à la trame {ackFrame} : hôte {snap.Step}, client {peerStep}.");
+                    return;
+                }
+                if(peerEntities!=snap.EntityCount)
+                {
+                    CaptureDiagnostics();
+                    RecoverPeer(peerId,$"Nombre d'entités différent à la trame {ackFrame} : hôte {snap.EntityCount}, client {peerEntities}.");
+                    return;
+                }
+                if(peerMotion!=snap.VehicleMotionFingerprint)
+                {
+                    motionPhaseReports++;
+                    if(motionPhaseReports<=5||motionPhaseReports%200==0)
+                        log($"Conduite déphasée (toléré) à la trame {ackFrame} (pas {snap.Step}) ; "
+                            +$"{motionPhaseReports} fois. {DescribeBudgets(snap,peerPfQueue,peerPfBudget,peerRecomputed)}");
+                }
+                if(peerIntent!=snap.VehicleIntentFingerprint)
+                {
+                    intentReports++;
+                    if(intentReports<=5||intentReports%200==0)
+                        log($"Intentions véhicules différentes (observé) à la trame {ackFrame} (pas {snap.Step}) ; "
+                            +$"{intentReports} fois. {DescribeBudgets(snap,peerPfQueue,peerPfBudget,peerRecomputed)}");
+                }
+                if(peerPathFinding!=snap.PathFindingFingerprint)
+                {
+                    pathFindingPhaseReports++;
+                    if(pathFindingPhaseReports<=5||pathFindingPhaseReports%500==0)
+                        log($"Recherche de chemin déphasée (toléré) à la trame {ackFrame} (pas {snap.Step}) ; "
+                            +$"{pathFindingPhaseReports} fois. {DescribeBudgets(snap,peerPfQueue,peerPfBudget,peerRecomputed)}");
+                }
+
+                if(peerVehicles!=snap.VehicleFingerprint)
+                {
+                    if(!pendingVehicleMismatch)
+                    {
+                        pendingVehicleMismatch=true;
+                        pendingVehicleSinceFrame=ackFrame;
+                        pendingVehicleReason=$"Position de véhicule différente à la trame {ackFrame} (pas {snap.Step}) : "
+                            +$"hôte {snap.VehicleFingerprint:X16}, client {peerVehicles:X16}. "
+                            +DescribeBudgets(snap,peerPfQueue,peerPfBudget,peerRecomputed);
+                    }
+                    else if(!awaitingVehicleTable&&!drainingForVehicleTable
+                        &&ackFrame-pendingVehicleSinceFrame>=VehicleGraceFrames)
+                    {
+                        // Drain pipelined frames first so host and client compare vehicles at the
+                        // exact same game.Step instead of two different steps in flight.
+                        drainingForVehicleTable=true;
+                        pendingVehicleTablePeerId=peerId;
+                        log($"Écart véhicules persistant depuis {ackFrame-pendingVehicleSinceFrame} trames ; "
+                            +"vidange du pipeline avant relevé comparatif.");
+                    }
+                }
+                else if(pendingVehicleMismatch)
+                {
+                    softDivergencesHealed++;
+                    log($"Écart véhicules résorbé tout seul à la trame {ackFrame} "
+                        +$"(après {ackFrame-pendingVehicleSinceFrame} trames ; résorbés {softDivergencesHealed}).");
+                    ClearPendingVehicleMismatch();
+                    drainingForVehicleTable=false;
+                    phaseToleratedSinceFrame=-1;phaseWorstGap=0;
+                }
+
+                if(hasHash&&snap.Hash!=null)
+                {
+                    if(!Wire.Equal(peerHash,snap.Hash))
+                    {
+                        var reason=DescribeDigestDifference(snap,peerHash)
+                            +$" (client : {peerDigestEntities} entités, terrain {peerTerrain:X16}).";
+                        if(pendingDigestMismatch)
+                        {
+                            CaptureDiagnostics();
+                            RecoverPeer(peerId,reason+" Écart confirmé au contrôle suivant.");
+                            return;
+                        }
+                        pendingDigestMismatch=true;pendingDigestReason=reason;matchingDigestStreak=0;
+                        log(reason+" Contrôle de confirmation en attente.");
+                    }
+                    else
+                    {
+                        if(pendingDigestMismatch)
+                        {
+                            log($"Écart d'empreinte résorbé au contrôle suivant à la trame {ackFrame}.");
+                            pendingDigestMismatch=false;pendingDigestReason="";
+                        }
+                        matchingDigestStreak++;
+                        if(matchingDigestStreak%5==0)
+                            log($"Empreinte complète vérifiée et identique à la trame {ackFrame} ({matchingDigestStreak} de suite).");
+                    }
+                }
+                else if(hasHash!=(snap.Hash!=null)&&!digestIntervalMismatchLogged)
+                {
+                    // Tolerate a peer running a different DigestInterval (e.g. 2000 vs 10000) so
+                    // forgetting to update one player's DLL never kills the session; common
+                    // multiples (every 10000 frames) are still verified in full.
+                    digestIntervalMismatchLogged=true;
+                    log($"Joueur {peerId} a un intervalle d'empreinte différent à la trame {ackFrame} "
+                        +"(un joueur n'a pas encore mis à jour CoopCaptain.dll) ; vérification alignée sur les multiples communs.");
+                }
+                TrimVerificationHistory();
             }
         }
         static void Require(bool ok,string message){if(!ok)throw new InvalidDataException(message);}
@@ -1203,28 +1325,40 @@ namespace CoopCaptain
         }
 
         /// <summary>
-        /// A player pressed play while the shared game is paused. Like speed, pause belongs to the
-        /// host; if it lets players change the speed it is asked to resume, as "/resume".
+        /// A player pressed pause or play (not the Escape menu). If the host allows players to
+        /// control speed/pause, forward "/pause" or "/resume" to the host.
         /// </summary>
-        void ForwardResumeRequest()
+        void ForwardPauseRequest()
         {
-            if(!game.TakeResumeRequest()||Host||!game.Paused)return;
-            if(HostSpeedLimit<=0){log("Reprise demandée ici : l'hôte ne laisse pas les joueurs la décider.");return;}
-            if(DateTime.UtcNow-lastSpeedRequest<TimeSpan.FromMilliseconds(400))return;
-            lastSpeedRequest=DateTime.UtcNow;
-            try{SendChat("/resume");log("Reprise de la partie demandée à l'hôte.");}
-            catch(Exception e){log("Demande de reprise non envoyée : "+e.Message);}
+            int wanted=game.TakePauseRequest();
+            if(Host||wanted==0)return;
+            bool wantPause=wanted>0;
+            if(wantPause==game.Paused)return;
+            if(HostSpeedLimit<=0){log((wantPause?"Pause":"Reprise")+" demandée ici : l'hôte ne laisse pas les joueurs la décider.");return;}
+            if(DateTime.UtcNow-lastPauseRequest<TimeSpan.FromMilliseconds(250))return;
+            lastPauseRequest=DateTime.UtcNow;
+            try
+            {
+                SendChat(wantPause?"/pause":"/resume");
+                log((wantPause?"Pause":"Reprise")+" de la partie demandée à l'hôte.");
+            }
+            catch(Exception e){log("Demande de pause/reprise non envoyée : "+e.Message);}
         }
 
 #if !COOP_SERVER
         /// <summary>
-        /// Host side of a player's speed request, for a game hosted from the game itself. The
-        /// dedicated server has its own chat commands (ServerMain) and does not come through here.
+        /// Host side of a player's speed/pause request, for a game hosted from the game itself.
         /// </summary>
         void AnswerPlayerRequest(string chat)
         {
             if(!Host||game==null||!Running||PlayerSpeedLimit<=0||!chat.StartsWith("/",StringComparison.Ordinal))return;
             var parts=chat.Substring(1).Trim().Split(new[]{' '},StringSplitOptions.RemoveEmptyEntries);
+            if(parts.Length==1&&parts[0].Equals("pause",StringComparison.OrdinalIgnoreCase))
+            {
+                if(HoldingForLoad){resumeAfterHold=false;log("Pause demandée pendant un chargement : la partie restera en pause.");}
+                else if(!game.Paused){game.QueuePause(true);log("Pause demandée par un joueur, appliquée pour tous.");}
+                return;
+            }
             if(parts.Length==1&&(parts[0].Equals("resume",StringComparison.OrdinalIgnoreCase)||parts[0].Equals("play",StringComparison.OrdinalIgnoreCase)))
             {
                 if(HoldingForLoad){resumeAfterHold=true;log("Reprise demandée pendant un chargement : elle aura lieu quand tout le monde sera prêt.");}
@@ -1298,9 +1432,9 @@ namespace CoopCaptain
             // A save taken mid-game carries the frame it was taken at, so that whoever loads it
             // takes up the count where the host left it rather than starting again from one.
             Running=false;Loading=true;ownReady=false;game=null;Frame=pendingLoadFrame;rawMismatchReported=false;frameHash=null;
-            foreach(var peer in ActivePeers){peer.Ready=false;peer.AwaitingAck=false;peer.CommandId=0;peer.Started=false;peer.InStep=false;peer.NextFrame=0;}
-            frameHistory.Clear();LastQueuedFrame=0;catchingUpAnnounced=false;
-            pending.Clear();incomingFrames.Clear();playing=false;hostStepsLeft=0;phaseSince=DateTime.UtcNow;
+            foreach(var peer in ActivePeers){peer.Ready=false;peer.PendingAcks.Clear();peer.CommandId=0;peer.Started=false;peer.InStep=false;peer.NextFrame=0;}
+            frameHistory.Clear();LastQueuedFrame=0;
+            pending.Clear();ResetPacingState(true);phaseSince=DateTime.UtcNow;
             resyncRequested=false;framesDroppedAfterResync=0;
             Status=Text.T("Chargement du même état sur les deux machines…","Loading the same state on both machines…");
             // Absolute local path is selected locally, never supplied by the remote peer.
@@ -1349,136 +1483,233 @@ namespace CoopCaptain
                     // frame is born — otherwise a player catching up would advance one frame per
                     // frame of everyone else's and never actually close the gap.
                     DeliverFrames();
+                    double nowMs=NowMs;
+                    int speed=Math.Max(1,game.Sim.SimSpeedMult);
+                    double stepInterval=(double)SimStepMs/speed;
+
+                    // If we are awaiting a vehicle table reply, guard against a silent peer.
+                    if(awaitingVehicleTable&&vehicleTableSentAtMs>0&&nowMs-vehicleTableSentAtMs>5000.0)
+                    {
+                        awaitingVehicleTable=false;vehicleTableSentAtMs=0;vehicleTableRequestedAtFrame=-1;
+                        var reason=pendingVehicleReason+" Aucune réponse au relevé de véhicules.";
+                        ClearPendingVehicleMismatch();
+                        RecoverPeer(pendingVehicleTablePeerId,reason);
+                        return;
+                    }
+
+                    // Step the currently open host frame on a smooth real-time cadence (1 step per
+                    // Unity frame normally, avoiding VehiclesRenderingManager GPU readback stalls).
                     if(hostStepsLeft>0)
                     {
                         int ran=0;
-                        while(hostStepsLeft>0&&DateTime.UtcNow>=hostNextStepAt&&ran<3)
+                        int maxPerUpdate=(nowMs-hostNextStepAtMs>120.0)?2:1;
+                        while(hostStepsLeft>0&&nowMs>=hostNextStepAtMs&&ran<maxPerUpdate)
                         {
-                            RunHostStep();ran++;
-                            hostNextStepAt=hostNextStepAt.AddMilliseconds(StepIntervalMs);
+                            float carryMs=game.Paused?0f:(float)Math.Max(0.0,Math.Min(80.0,(nowMs-hostNextStepAtMs)*speed));
+                            RunHostStep(carryMs);ran++;
+                            hostNextStepAtMs+=stepInterval;
+                            if(nowMs-hostNextStepAtMs>250.0)hostNextStepAtMs=nowMs;
                         }
-                        if(hostStepsLeft>0){if(ran==0)game.IdleUi();return;}
-                        CompleteHostFrame();
+                        if(hostStepsLeft==0)CompleteHostFrame();
+                        if(ran==0)game.IdleUi(speed);
+                        return;
                     }
-                    // A shared simulation moves at the speed of whoever answers last.
-                    if(peerStates.Count>0&&!awaitingAck&&readyAt==default(DateTime))readyAt=DateTime.UtcNow;
-                    if(peerStates.Count==0||awaitingAck
-                        ||DateTime.UtcNow-lastFrame<TimeSpan.FromMilliseconds(lastPacingMs)){game.IdleUi();return;}
-                    // Taken from the front, up to what one frame can carry. The remainder stays
-                    // for the next frame rather than being packed into a message too large to send.
-                    MeasureFramePeriod();
+
+                    // Once the pipeline is drained, request a VehicleTable at an identical step.
+                    if(drainingForVehicleTable)
+                    {
+                        if(MaxPeerInFlight==0)
+                        {
+                            drainingForVehicleTable=false;
+                            if(peerStates.ContainsKey(pendingVehicleTablePeerId))
+                            {
+                                awaitingVehicleTable=true;
+                                vehicleTableRequestedAtFrame=Frame;
+                                vehicleTableSentAtMs=nowMs;
+                                vehicleTablesRequested++;
+                                Link.SendTo(pendingVehicleTablePeerId,Kind.VehicleTableRequest,
+                                    Wire.Pack(w=>{w.Write(epoch);w.Write(Frame);}));
+                                log($"Relevé de véhicules demandé au joueur {pendingVehicleTablePeerId} à la trame {Frame} (pas {game.Step}).");
+                            }
+                        }
+                        hostStreamActive=false;
+                        game.IdleUi(speed);
+                        return;
+                    }
+
+                    int maxInFlight=MaxInFlightFor(speed);
+                    if(peerStates.Count==0||awaitingVehicleTable||MaxPeerInFlight>=maxInFlight)
+                    {
+                        if(peerStates.Count>0&&!awaitingVehicleTable&&MaxPeerInFlight>=maxInFlight)
+                        {
+                            if(pipelineStallStartedAtMs<=0)pipelineStallStartedAtMs=nowMs;
+                            else if(nowMs-pipelineStallStartedAtMs>=80.0&&nowMs-lastPipelineStallLogAtMs>=15000.0)
+                            {
+                                PeerState slowest=null;
+                                foreach(var p in peerStates.Values)
+                                    if(p.InStep&&(slowest==null||p.PendingAcks.Count>slowest.PendingAcks.Count))slowest=p;
+                                if(slowest!=null)
+                                    log($"[pipeline] Attente du joueur {slowest.Id} ({slowest.PendingAcks.Count}/{maxInFlight} trames en vol, "
+                                        +$"latence mesurée {slowest.OverheadMs:F0} ms, blocage {(nowMs-pipelineStallStartedAtMs):F0} ms).");
+                                lastPipelineStallLogAtMs=nowMs;
+                            }
+                        }
+                        else pipelineStallStartedAtMs=0;
+                        hostStreamActive=false;
+                        game.IdleUi(speed);
+                        return;
+                    }
+                    pipelineStallStartedAtMs=0;
+
+                    if(!hostStreamActive)
+                    {
+                        hostStreamActive=true;
+                        hostNextStepAtMs=nowMs;
+                    }
+                    if(nowMs<hostNextStepAtMs){game.IdleUi(speed);return;}
+
+                    // Emit the next pipelined frame right on the real-time step boundary so there
+                    // is never a stop-and-wait stall between batches, even at 100–250 ms RTT.
                     var batch=TakeFrameBatch();Frame++;
                     long firstFrame=Frame;
-                    // Each game.Run is exactly one simulation step, so the host's chosen speed is
-                    // expressed as steps per frame rather than by letting the engine run faster.
-                    // The count travels in the Frame packet, so the client obeys it whatever its
-                    // own speed setting says and the two can never disagree on how far to advance.
-                    // Speed shortens the interval between frames rather than piling more steps into
-                    // one. GameRunner interpolates a single simulation update at a time, so steps
-                    // taken back to back are drawn at once and only the last one is smoothed: that
-                    // is why vehicles stuttered as soon as the game was accelerated. Steps per frame
-                    // stay driven by latency alone, which keeps the picture as smooth at speed three
-                    // as at speed one. A slow link now limits the speed actually reached instead of
-                    // degrading the rendering.
-                    // Saving changes the simulation — the pathfinding manager restarts whatever
-                    // search is in flight and forgets which vehicles had failed to navigate — and the
-                    // game decides when to save from the wall clock, so two machines used to do it at
-                    // two different simulation steps and their vehicles diverged from there. The host
-                    // decides instead, and both machines save between the same two steps.
-                    // The game decides when, using whatever interval this player configured and
-                    // honouring their having switched autosaving off entirely. The mod only decides
-                    // that both machines do it on the same frame.
-                    if(Plugin.Instance!=null&&Plugin.Instance.AutosaveRequested)
+                    if(Plugin.Instance!=null&&Plugin.Instance.AutosaveRequested&&!autosaveOnNextFrame)
                     {
                         Plugin.Instance.AutosaveRequested=false;autosaveOnNextFrame=true;
                     }
                     bool saveNow=autosaveOnNextFrame||snapshotOnNextFrame;
-                    int speed=Math.Max(1,game.Sim.SimSpeedMult);
-                    // Smooth pace plays one step per round trip. At normal speed that is exactly
-                    // 0.7.1, which players prefer. But a round trip over the internet (a Steam relay
-                    // is around a hundred milliseconds) already takes as long as one step at speed
-                    // one, so x2 and x3 changed nothing: the speed buttons looked broken. Once the
-                    // host accelerates, a frame now carries enough steps to reach the speed asked
-                    // for. They are still played one at a time, spaced out, on every machine.
-                    int paceSteps=SmoothPace&&speed<=1?1:ThroughputBatchSize(speed);
+                    int paceSteps=game.Paused?1:PipelineBatchSize(speed,maxInFlight);
                     lastBatchSteps=Math.Min(MaxStepsPerFrame,paceSteps);
                     lastPacingMs=Math.Max(1,lastBatchSteps*SimStepMs/speed);
+                    long endFrame=firstFrame+lastBatchSteps-1;
+                    lastSentEndFrame=endFrame;
                     game.Inject(batch,true,myOwner);
                     int pathFinderId=game.CurrentPathFinderId();
                     var payload=Wire.Pack(w=>{w.Write(epoch);w.Write(firstFrame);w.Write(game.Step);w.Write((byte)lastBatchSteps);w.Write(pathFinderId);w.Write(saveNow);Command.Write(w,batch);});
                     frameHistory.Add(new SentFrame{Frame=firstFrame,Steps=lastBatchSteps,Payload=payload});
                     DeliverFrames();
                     lastFrame=DateTime.UtcNow;
-                    // Only those already playing this frame are waited for. Someone still working
-                    // through a backlog answers for the frames they play as they reach them.
+                    hostFrameSentAtMs=nowMs;
+                    hostFrameStepIntervalMs=stepInterval;
                     foreach(var peer in ActivePeers)
-                        if(peer.InStep){peer.AwaitingAck=true;peer.FrameSentAt=lastFrame;}
+                        if(peer.InStep)peer.PendingAcks.Enqueue((endFrame,lastFrame));
                     hostFirstFrame=firstFrame;hostSaveNow=saveNow;hostFrameSteps=lastBatchSteps;hostStepsLeft=lastBatchSteps;
-                    RunHostStep();
-                    hostNextStepAt=DateTime.UtcNow.AddMilliseconds(StepIntervalMs);
+                    float firstCarryMs=game.Paused?0f:(float)Math.Max(0.0,Math.Min(80.0,(nowMs-hostNextStepAtMs)*speed));
+                    RunHostStep(firstCarryMs);
+                    hostNextStepAtMs+=stepInterval;
+                    if(nowMs-hostNextStepAtMs>250.0)hostNextStepAtMs=nowMs;
 #if COOP_SERVER
                     // Nobody watches the server: its steps are played at once.
                     while(hostStepsLeft>0)RunHostStep();
 #endif
                     if(hostStepsLeft==0)CompleteHostFrame();
                 }
-                else if(playing&&incomingFrames.Count==0)
+                else
                 {
-                    // The rest of the frame, one step at a time; never more than a few in one
-                    // update, so that a slow update does not turn back into a jump.
-                    int ran=0;
-                    while(playingStepsLeft>0&&DateTime.UtcNow>=playingNextStepAt&&ran<3)
+                    double nowMs=NowMs;
+                    int speed=Math.Max(1,game.Sim.SimSpeedMult);
+                    double stepInterval=(double)SimStepMs/speed;
+                    int totalBufferedSteps=playingStepsLeft+queuedSteps;
+
+                    // Separate true catch-up (join-in-progress / resync / long freeze) from normal
+                    // pipelined buffering with generous hysteresis so a high-RTT peer never drops
+                    // into jerky bulk catch-up during ordinary network spikes.
+                    if(!isCatchingUp)
                     {
-                        RunPlayingStep();ran++;
-                        playingNextStepAt=playingNextStepAt.AddMilliseconds(StepIntervalMs);
+                        if(NoSpread&&incomingFrames.Count>0)isCatchingUp=true;
+                        else if(incomingFrames.Count>=28||(incomingFrames.Count>=14&&totalBufferedSteps*stepInterval>=2500.0))
+                            isCatchingUp=true;
                     }
-                    if(playingStepsLeft==0)FinishFrame();
-                    else if(ran==0)game.IdleUi();
-                }
-                else if(incomingFrames.Count==1&&!playing&&!NoSpread)
-                {
-                    if(!BeginFrame())return;
-                    RunPlayingStep();
-                    playingNextStepAt=DateTime.UtcNow.AddMilliseconds(StepIntervalMs);
-                    if(playingStepsLeft==0)FinishFrame();
+                    else if(!NoSpread&&incomingFrames.Count<=1&&totalBufferedSteps<=2)
+                    {
+                        isCatchingUp=false;
+                    }
+
+                    if(isCatchingUp)
+                    {
+                        clientStreamActive=false;clientBufferWaitSinceMs=0;
+                        if(playing){while(playingStepsLeft>0)RunPlayingStep();FinishFrame();}
+                        var started=DateTime.UtcNow;
+                        bool behind=incomingFrames.Count>1;
+                        if(behind&&!catchingUpAnnounced)
+                        {
+                            catchingUpAnnounced=true;catchUpTraced=0;
+                            CatchUpTotal=incomingFrames.Count;catchUpStartedAt=DateTime.UtcNow;
+                            log($"Rattrapage : {incomingFrames.Count} trame(s) de retard à la trame {Frame} "
+                                +$"(pas {game.Step}).");
+                        }
+                        while(incomingFrames.Count>0)
+                        {
+                            if(!PlayOneFrame())return;
+                            if((DateTime.UtcNow-started).TotalMilliseconds>=CatchUpBudgetMs)break;
+                        }
+                        if(catchingUpAnnounced&&incomingFrames.Count<=1)
+                        {
+                            catchingUpAnnounced=false;
+                            log($"Rattrapage terminé à la trame {Frame} (pas {game.Step}) en "
+                                +$"{(DateTime.UtcNow-catchUpStartedAt).TotalSeconds:F1} s "
+                                +$"pour {CatchUpTotal} trame(s) annoncée(s).");
+                            CatchUpTotal=0;
+                        }
+                        Status=incomingFrames.Count>1
+                            ?Text.T($"Rattrapage — {incomingFrames.Count} trame(s) de retard",
+                                    $"Catching up — {incomingFrames.Count} frame(s) behind")
+                            :Text.T("Partie coopérative — synchronisée avec l'hôte","Co-op game — in step with the host");
+                        return;
+                    }
+
+                    if(totalBufferedSteps<=0)
+                    {
+                        clientStreamActive=false;clientBufferWaitSinceMs=0;
+                        game.IdleUi(speed);
+                        return;
+                    }
+
+                    // Small playout jitter buffer on Internet links (0 ms on LAN) with a gentle
+                    // PLL so network jitter is absorbed without ever running dry or hitching.
+                    double latencyMs=Link!=null?Link.LatencyMs:0;
+                    double targetBufferMs=(latencyMs>20&&!game.Paused)?Math.Min(90.0,Math.Max(25.0,latencyMs*0.22)):0.0;
+                    int startSteps=(targetBufferMs>0&&speed>=2)?2:1;
+
+                    if(!clientStreamActive)
+                    {
+                        if(totalBufferedSteps<startSteps)
+                        {
+                            if(clientBufferWaitSinceMs<=0)clientBufferWaitSinceMs=nowMs;
+                            if(nowMs-clientBufferWaitSinceMs<75.0){game.IdleUi(speed);return;}
+                        }
+                        clientBufferWaitSinceMs=0;
+                        clientStreamActive=true;
+                        playingNextStepAtMs=nowMs;
+                    }
+
+                    double bufferedMs=totalBufferedSteps*stepInterval;
+                    float rateMult=1f;
+                    if(!game.Paused)
+                    {
+                        if(bufferedMs>targetBufferMs+300.0)rateMult=1.15f;
+                        else if(bufferedMs>targetBufferMs+140.0)rateMult=1.08f;
+                        else if(bufferedMs>targetBufferMs+60.0)rateMult=1.04f;
+                        else if(targetBufferMs>0&&bufferedMs<targetBufferMs*0.5&&totalBufferedSteps<=1)rateMult=0.96f;
+                    }
+                    double effectiveInterval=stepInterval/rateMult;
+
+                    int ran=0;
+                    int maxPerUpdate=(nowMs-playingNextStepAtMs>120.0)?2:1;
+                    while(ran<maxPerUpdate&&nowMs>=playingNextStepAtMs&&(playingStepsLeft>0||incomingFrames.Count>0))
+                    {
+                        if(!playing)
+                        {
+                            if(!BeginFrame())return;
+                        }
+                        float carryMs=game.Paused?0f:(float)Math.Max(0.0,Math.Min(80.0,(nowMs-playingNextStepAtMs)*speed*rateMult));
+                        RunPlayingStep(carryMs);ran++;
+                        playingNextStepAtMs+=effectiveInterval;
+                        if(nowMs-playingNextStepAtMs>250.0)playingNextStepAtMs=nowMs;
+                        if(playingStepsLeft==0)FinishFrame();
+                    }
+                    if(ran==0)game.IdleUi(speed*rateMult);
                     Status=Text.T("Partie coopérative — synchronisée avec l'hôte","Co-op game — in step with the host");
                 }
-                else if(incomingFrames.Count>0)
-                {
-                    // Behind: whatever was being spread out is finished at once first.
-                    if(playing){while(playingStepsLeft>0)RunPlayingStep();FinishFrame();}
-                    // A backlog is played through as fast as this machine will allow, within a
-                    // budget so the game keeps drawing and stays answerable. It is how someone who
-                    // has just joined, or who has just been put right, returns to everyone else's
-                    // present instead of the others waiting for them.
-                    var started=DateTime.UtcNow;
-                    bool behind=incomingFrames.Count>1;
-                    if(behind&&!catchingUpAnnounced)
-                    {
-                        catchingUpAnnounced=true;catchUpTraced=0;
-                        CatchUpTotal=incomingFrames.Count;catchUpStartedAt=DateTime.UtcNow;
-                        log($"Rattrapage : {incomingFrames.Count} trame(s) de retard à la trame {Frame} "
-                            +$"(pas {game.Step}).");
-                    }
-                    while(incomingFrames.Count>0)
-                    {
-                        if(!PlayOneFrame())return;
-                        if((DateTime.UtcNow-started).TotalMilliseconds>=CatchUpBudgetMs)break;
-                    }
-                    if(catchingUpAnnounced&&incomingFrames.Count==0)
-                    {
-                        catchingUpAnnounced=false;
-                        log($"Rattrapage terminé à la trame {Frame} (pas {game.Step}) en "
-                            +$"{(DateTime.UtcNow-catchUpStartedAt).TotalSeconds:F1} s "
-                            +$"pour {CatchUpTotal} trame(s) annoncée(s).");
-                        CatchUpTotal=0;
-                    }
-                    Status=incomingFrames.Count>1
-                        ?Text.T($"Rattrapage — {incomingFrames.Count} trame(s) de retard",
-                                $"Catching up — {incomingFrames.Count} frame(s) behind")
-                        :Text.T("Partie coopérative — synchronisée avec l'hôte","Co-op game — in step with the host");
-                }
-                else game.IdleUi();
             }
             catch(Exception e){FailFrom(e);}
         }
@@ -1492,49 +1723,61 @@ namespace CoopCaptain
         int hostStepsLeft,hostFrameSteps;
         long hostFirstFrame;
         bool hostSaveNow;
-        DateTime hostNextStepAt;
 
-        void RunHostStep()
+        void RunHostStep(float carrySimMs=0f)
         {
             var timer=System.Diagnostics.Stopwatch.StartNew();
-            game.Run();hostStepsLeft--;
+            game.Run(carrySimMs);hostStepsLeft--;
             simMsPerStep=simMsPerStep*0.8+timer.Elapsed.TotalMilliseconds*0.2;
-        }
-
-        /// <summary>Plays at once whatever is left of the host's frame: an answer is about to be weighed against it.</summary>
-        void FinishHostSteps()
-        {
-            if(hostStepsLeft<=0)return;
-            while(hostStepsLeft>0)RunHostStep();
-            CompleteHostFrame();
         }
 
         /// <summary>What the host records once the frame's last step has been played.</summary>
         void CompleteHostFrame()
         {
-                    if(hostSaveNow)
-                    {
-                        if(snapshotOnNextFrame)
-                        {
-                            // This host's single save of this frame IS the copy the waiting players
-                            // get. Every other machine writes exactly one save of its own here, so
-                            // the change that saving makes happens identically on all of them.
-                            snapshotOnNextFrame=false;
-                            TakeWorldSnapshot(hostFirstFrame+hostFrameSteps-1);
-                            if(autosaveOnNextFrame)
-                                log("Sauvegarde automatique reportée d'une trame : l'état envoyé "
-                                    +"compte pour la sauvegarde de celle-ci.");
-                        }
-                        else{autosaveOnNextFrame=false;StartSynchronisedSave();}
-                    }
-                    Frame=hostFirstFrame+hostFrameSteps-1;
-                    frameEntityCount=game.EntityCount;frameVehicleFingerprint=game.VehicleFingerprint();
-                    framePathFindingFingerprint=game.PathFindingFingerprint();
-                    frameVehicleMotionFingerprint=game.VehicleMotionFingerprint();
-                    frameVehicleIntentFingerprint=game.VehicleIntentFingerprint();
-                    frameHash=CrossesDigestBoundary(hostFirstFrame,hostFrameSteps)?game.Digest():null;
-                    // Nobody in step for this frame: nobody will answer for its commands.
-                    if(!awaitingAck)game.ForgetUnverifiedResults();
+            if(hostSaveNow)
+            {
+                if(snapshotOnNextFrame)
+                {
+                    // This host's single save of this frame IS the copy the waiting players
+                    // get. Every other machine writes exactly one save of its own here, so
+                    // the change that saving makes happens identically on all of them.
+                    snapshotOnNextFrame=false;
+                    TakeWorldSnapshot(hostFirstFrame+hostFrameSteps-1);
+                    if(autosaveOnNextFrame)
+                        log("Sauvegarde automatique reportée d'une trame : l'état envoyé "
+                            +"compte pour la sauvegarde de celle-ci.");
+                }
+                else{autosaveOnNextFrame=false;StartSynchronisedSave();}
+            }
+            Frame=hostFirstFrame+hostFrameSteps-1;
+            frameEntityCount=game.EntityCount;
+            game.ComputeFrameFingerprints(out frameVehicleFingerprint,out frameVehicleMotionFingerprint,
+                out frameVehicleIntentFingerprint,out framePathFindingFingerprint);
+            frameHash=CrossesDigestBoundary(hostFirstFrame,hostFrameSteps)?game.Digest():null;
+            var cmdResults=game.CaptureProcessedResults();
+            verificationHistory.Add(new HostFrameSnapshot
+            {
+                FirstFrame=hostFirstFrame,
+                EndFrame=Frame,
+                Steps=hostFrameSteps,
+                Step=game.Step,
+                EntityCount=frameEntityCount,
+                VehicleFingerprint=frameVehicleFingerprint,
+                PathFindingFingerprint=framePathFindingFingerprint,
+                VehicleMotionFingerprint=frameVehicleMotionFingerprint,
+                VehicleIntentFingerprint=frameVehicleIntentFingerprint,
+                PfQueue=game.PathFindingQueueLength(),
+                PfBudget=game.PathFindingStepsRemaining(),
+                RecomputedChunks=game.RecomputedChunks(),
+                Hash=frameHash,
+                DigestEntityCount=frameHash!=null?game.LastDigestEntityCount:0,
+                TerrainCombined=frameHash!=null?unchecked((long)game.LastTerrainFingerprint.Combined):0L,
+                SentAtMs=hostFrameSentAtMs,
+                StepIntervalMs=hostFrameStepIntervalMs,
+                CommandResults=cmdResults
+            });
+            TrimVerificationHistory();
+            DrainDeferredAcks();
         }
 
         bool PlayOneFrame()
@@ -1557,12 +1800,12 @@ namespace CoopCaptain
         static readonly bool NoSpread=Environment.GetEnvironmentVariable("COOP_NO_SPREAD")=="1";
         IncomingFrame playingFrame;
         int playingStepsLeft,playingStepBefore;
-        DateTime playingNextStepAt;
         double StepIntervalMs=>(double)SimStepMs/Math.Max(1,game?.Sim.SimSpeedMult??1);
 
         bool BeginFrame()
         {
                     var batch=incomingFrames.Dequeue();
+                    queuedSteps=Math.Max(0,queuedSteps-batch.Steps);
                     if(batch.Step!=game.Step)
                     {
                         int actual=game.Step;
@@ -1574,7 +1817,7 @@ namespace CoopCaptain
                             +$"l'hôte annonce {batch.Step}, cette machine est à {actual} "
                             +$"(écart {actual-batch.Step}). Reprise demandée ; "
                             +$"{incomingFrames.Count} trame(s) en attente abandonnée(s).");
-                        incomingFrames.Clear();playing=false;hostStepsLeft=0;LastQueuedFrame=0;catchingUpAnnounced=false;
+                        ResetPacingState(true);LastQueuedFrame=0;
                         Link.Send(Kind.Resync,Wire.Pack(w=>{w.Write(epoch);w.Write(batch.Frame);w.Write(batch.Step);w.Write(actual);}));
                         Running=false;resyncRequested=true;framesDroppedAfterResync=0;
                         Status=Text.T("Désynchronisation détectée — l'hôte va renvoyer son état.",
@@ -1600,7 +1843,7 @@ namespace CoopCaptain
                     return true;
         }
 
-        void RunPlayingStep(){game.Run();playingStepsLeft--;}
+        void RunPlayingStep(float carrySimMs=0f){game.Run(carrySimMs);playingStepsLeft--;}
 
         void FinishFrame()
         {
@@ -1612,7 +1855,7 @@ namespace CoopCaptain
                             +$"{stepAfter-stepBefore} effectué(s) (de {stepBefore} à {stepAfter}). "
                             +(game.Paused?"La simulation est EN PAUSE : elle ne peut pas avancer."
                                          :"La simulation n'avance pas d'un pas par pas demandé."));
-                    else if(incomingFrames.Count>0&&catchUpTraced<5)
+                    else if(isCatchingUp&&incomingFrames.Count>0&&catchUpTraced<5)
                     {
                         catchUpTraced++;
                         log($"Rattrapage, trame {batch.Frame} : {batch.Steps} pas, "
@@ -1622,9 +1865,11 @@ namespace CoopCaptain
                     Frame=batch.Frame+batch.Steps-1;
                     if(batch.SaveNow)StartSynchronisedSave();
                     var hash=CrossesDigestBoundary(batch.Frame,batch.Steps)?game.Digest():null;
+                    game.ComputeFrameFingerprints(out long vf,out long vmf,out long vif,out long pff);
+                    int pfQueue=game.PathFindingQueueLength(),pfBudget=game.PathFindingStepsRemaining(),recomputed=game.RecomputedChunks();
                     Link.Send(Kind.Ack,Wire.Pack(w=>
                     {
-                        w.Write(epoch);w.Write(Frame);game.WriteLastResults(w);w.Write(game.Step);w.Write(game.EntityCount);w.Write(game.VehicleFingerprint());w.Write(game.PathFindingFingerprint());w.Write(game.VehicleMotionFingerprint());w.Write(game.VehicleIntentFingerprint());w.Write(game.PathFindingQueueLength());w.Write(game.PathFindingStepsRemaining());w.Write(game.RecomputedChunks());w.Write(hash!=null);
+                        w.Write(epoch);w.Write(Frame);game.WriteLastResults(w);w.Write(game.Step);w.Write(game.EntityCount);w.Write(vf);w.Write(pff);w.Write(vmf);w.Write(vif);w.Write(pfQueue);w.Write(pfBudget);w.Write(recomputed);w.Write(hash!=null);
                         if(hash!=null)
                         {
                             w.Write(hash);w.Write(game.LastDigestEntityCount);
@@ -1806,10 +2051,105 @@ namespace CoopCaptain
             return game.LookAtTile(markerX,markerY);
         }
 
+        // ---- Live remote player cursors (purely visual, never affects simulation) ----
+        public sealed class RemoteCursor
+        {
+            public byte Owner;
+            public string Name;
+            public float TargetX,TargetY,TargetZ;
+            public float DisplayX,DisplayY,DisplayZ;
+            public bool Initialized;
+            public DateTime UpdatedAt;
+        }
+
+        public bool ShowCursors=true;
+        readonly Dictionary<byte,RemoteCursor> remoteCursors=new Dictionary<byte,RemoteCursor>();
+#if !COOP_SERVER
+        DateTime lastCursorSendAt=DateTime.MinValue,lastCursorLerpAt=DateTime.UtcNow;
+        float lastSentCursorX=float.NaN,lastSentCursorY=float.NaN,lastSentCursorZ=float.NaN;
+        static readonly TimeSpan CursorSendInterval=TimeSpan.FromMilliseconds(55);
+        static readonly TimeSpan CursorHeartbeatInterval=TimeSpan.FromMilliseconds(1200);
+#endif
+        internal static readonly TimeSpan CursorLifetime=TimeSpan.FromSeconds(4);
+
+        public IReadOnlyCollection<RemoteCursor> RemoteCursors=>remoteCursors.Values;
+
+        static string CleanCursorName(string name,byte owner)
+        {
+            var clean=new string((name??"").Where(c=>!char.IsControl(c)).ToArray()).Trim();
+            if(clean.Length>24)clean=clean.Substring(0,24);
+            if(clean.Length==0)clean=owner==0?Text.T("Hôte","Host"):Text.T($"Joueur {owner}",$"Player {owner}");
+            return clean;
+        }
+
+        void UpdateRemoteCursor(byte owner,float x,float y,float z,string name)
+        {
+            if(!remoteCursors.TryGetValue(owner,out var cursor))
+            {
+                cursor=new RemoteCursor{Owner=owner,DisplayX=x,DisplayY=y,DisplayZ=z,Initialized=true};
+                remoteCursors[owner]=cursor;
+            }
+            cursor.Name=name;
+            cursor.TargetX=x;cursor.TargetY=y;cursor.TargetZ=z;
+            if(!cursor.Initialized){cursor.DisplayX=x;cursor.DisplayY=y;cursor.DisplayZ=z;cursor.Initialized=true;}
+            cursor.UpdatedAt=DateTime.UtcNow;
+        }
+
+#if !COOP_SERVER
+        public void PumpCursor(string localName)
+        {
+            var now=DateTime.UtcNow;
+            float dt=(float)Math.Max(0.0,Math.Min(0.1,(now-lastCursorLerpAt).TotalSeconds));
+            lastCursorLerpAt=now;
+
+            if(remoteCursors.Count>0)
+            {
+                float alpha=1f-(float)Math.Exp(-16.0*dt);
+                List<byte> stale=null;
+                foreach(var kv in remoteCursors)
+                {
+                    var c=kv.Value;
+                    if(now-c.UpdatedAt>CursorLifetime){if(stale==null)stale=new List<byte>();stale.Add(kv.Key);continue;}
+                    c.DisplayX+=(c.TargetX-c.DisplayX)*alpha;
+                    c.DisplayY+=(c.TargetY-c.DisplayY)*alpha;
+                    c.DisplayZ+=(c.TargetZ-c.DisplayZ)*alpha;
+                }
+                if(stale!=null)foreach(var k in stale)remoteCursors.Remove(k);
+            }
+
+            if(!ShowCursors||!Running||Loading||game==null||Link==null)return;
+            if(now-lastCursorSendAt<CursorSendInterval)return;
+            if(!game.TryGetCursorTile(out float x,out float y,out float z))return;
+
+            bool moved=float.IsNaN(lastSentCursorX)
+                ||Math.Abs(x-lastSentCursorX)>=0.08f
+                ||Math.Abs(y-lastSentCursorY)>=0.08f
+                ||Math.Abs(z-lastSentCursorZ)>=0.08f;
+            if(!moved&&now-lastCursorSendAt<CursorHeartbeatInterval)return;
+
+            lastCursorSendAt=now;
+            lastSentCursorX=x;lastSentCursorY=y;lastSentCursorZ=z;
+            var name=CleanCursorName(localName,myOwner);
+            var payload=Wire.Pack(w=>{w.Write(myOwner);w.Write(x);w.Write(y);w.Write(z);w.Write(name);});
+            if(Host)
+            {
+                foreach(var peer in ActivePeers)Link.TrySend(peer.Id,Kind.Cursor,payload);
+            }
+            else Link.TrySend(Kind.Cursor,payload);
+        }
+
+        public bool TryProjectCursorToScreen(RemoteCursor cursor,out float screenX,out float screenY)
+        {
+            screenX=screenY=0f;
+            if(!ShowCursors||!Running||Loading||game==null||cursor==null)return false;
+            return game.TryProjectTileToScreen(cursor.DisplayX,cursor.DisplayY,cursor.DisplayZ,out screenX,out screenY);
+        }
+#endif
+
         void CollectLocal()
         {
             var cmds=game.Capture(Host,myOwner);
-            ForwardSpeedRequest();ForwardResumeRequest();
+            ForwardSpeedRequest();ForwardPauseRequest();
             if(cmds.Count==0)return;
             if(Host&&pendingDigestMismatch)
             {
@@ -1827,7 +2167,6 @@ namespace CoopCaptain
         /// <summary>Upper bound on steps carried by one Frame packet. Part of the protocol.</summary>
         internal const int MaxStepsPerFrame=16;
         // ---- How fast the shared game can actually go ----
-        DateTime previousFrameStart,readyAt;
         double framePeriodMs=SimStepMs,frameOverheadMs,simMsPerStep;
         int lastReportedBatch=1;
         DateTime nextPaceReport;
@@ -1837,75 +2176,42 @@ namespace CoopCaptain
         /// the network, the other player's update and simulation, and back. Measured rather than
         /// estimated, because it is mostly the two machines' frame rates, which nothing else knows.
         /// </summary>
-        void MeasureFramePeriod()
+        int MaxInFlightFor(int speed)
         {
-            var now=DateTime.UtcNow;
-            // Up to the moment everyone had answered - not up to now. The wait after that is this
-            // mod holding the chosen speed, and counting it would keep the batch from ever shrinking.
-            var ready=readyAt==default(DateTime)?now:readyAt;readyAt=default(DateTime);
-            if(previousFrameStart!=default(DateTime))
-            {
-                var sample=(ready-previousFrameStart).TotalMilliseconds;
-                // A pause, a save or a load is not the pace of play.
-                if(sample>0&&sample<4000)
-                {
-                    framePeriodMs=framePeriodMs*0.8+sample*0.2;
-                    // The part of this frame that was not its own steps being played one by one:
-                    // the network and the machines' updates. Smoothed on its own, because frames of
-                    // different sizes in one average made the size swing between 1 and 16.
-                    var interval=(double)SimStepMs/Math.Max(1,game?.Sim.SimSpeedMult??1);
-                    var overheadSample=Math.Max(0,sample-(Math.Max(1,lastBatchSteps)-1)*interval);
-                    frameOverheadMs=frameOverheadMs*0.8+overheadSample*0.2;
-                }
-            }
-            previousFrameStart=now;
+            if(speed<=1)return 12;
+            if(speed==2)return 18;
+            return 24;
         }
 
         /// <summary>
-        /// Steps one frame must carry for the game to run at the speed the host chose.
-        ///
-        /// A frame's steps are played one at a time at the game's own rhythm (see "A frame being
-        /// played"), so a frame of N steps lasts (N-1) step intervals plus the fixed cost of a round
-        /// trip - the network and the two machines' updates. One step per frame is the smoothest
-        /// there is, and it is kept whenever the round trip lets the game reach nine tenths of the
-        /// chosen speed. Only a slower link is given more steps per frame, as few as reach that.
-        /// (0.7.2 to 0.7.7 sized frames to the whole round trip and played them back to back, which
-        /// reached the speed but made the picture jump: the faster the game, the bigger the jumps.)
+        /// Steps carried by one pipelined frame. With 12–24 frames allowed in flight, batches stay
+        /// tiny (1 step at ×1, 1–2 at ×2, 2–3 at ×3) while absorbing 600–1200+ ms RTT/jitter spikes
+        /// from the slowest peer in a 3+ player session without stalling vehicles or conveyors.
         /// </summary>
-        int ThroughputBatchSize(int speed)
+        int PipelineBatchSize(int speed,int maxInFlight)
         {
             double interval=(double)SimStepMs/Math.Max(1,speed);
-            // What a round trip costs beyond the steps themselves, out of the measured frame period.
-            double overhead=frameOverheadMs;
-            // N steps in (overhead + (N-1) intervals) reach 90 % of the speed when N >= 9 (overhead/interval - 1).
-            int batch=Math.Max(1,Math.Min(MaxStepsPerFrame,(int)Math.Ceiling(9*(overhead/interval-1)-0.01)));
+            double overhead=Math.Max(frameOverheadMs,(Link!=null&&Link.LatencyMs>0)?Link.LatencyMs+30.0:40.0);
+            // Pipeline window must cover the slowest peer's RTT + generous jitter headroom (~250 ms):
+            // maxInFlight * batch * interval >= overhead + 250 ms.
+            double neededSteps=(overhead+250.0)/(Math.Max(1,maxInFlight)*interval);
+            int batch=Math.Max(1,Math.Min(MaxStepsPerFrame,(int)Math.Ceiling(neededSteps)));
+            // Keep ×3 at >= 2 steps on Internet links so packet rate stays around 15 Hz instead of 30 Hz.
+            if(speed>=3&&overhead>60.0&&batch<2)batch=2;
             if(batch!=lastReportedBatch&&DateTime.UtcNow>=nextPaceReport)
             {
-                log($"Rythme : un aller-retour coûte {overhead:F0} ms hors simulation, {simMsPerStep:F1} ms par pas ici ; "
-                    +$"{batch} pas par trame, joués un par un, pour la vitesse ×{speed}.");
+                log($"Rythme pipeline : aller-retour max {overhead:F0} ms, {simMsPerStep:F1} ms/pas ; "
+                    +$"{batch} pas/trame (jusqu'à {maxInFlight} trames en vol) pour ×{speed}.");
                 lastReportedBatch=batch;nextPaceReport=DateTime.UtcNow.AddSeconds(30);
             }
             return batch;
         }
-        /// <summary>
-        /// Writes the host snapshot and asks the client for its own, once per epoch. Every detection
-        /// path goes through this: an entity-count difference used to recover without leaving any
-        /// trace, which is precisely the case where knowing which entity differs is the whole point.
-        /// </summary>
-        /// <summary>
-        /// The three inputs to the pathfinding step budget on both peers. The budget is
-        /// <c>MaxStepsPerUpdate + waiting * 25</c>, reduced by 25 for every clearance chunk the
-        /// search had to recompute, and it decides where a step-limited search stops — so it decides
-        /// which destination that search comes back with. Any of the three differing is enough to
-        /// send the same vehicle to two different tiles, which is what every divergence measured so
-        /// far turned out to be. The chunk count should now read zero on both peers; anything else
-        /// means the charge is still being applied and the budget is still cache-dependent.
-        /// </summary>
-        string DescribeBudgets(int peerQueue,int peerBudget,int peerChunks)
+
+        string DescribeBudgets(HostFrameSnapshot snap,int peerQueue,int peerBudget,int peerChunks)
         {
-            var queue=game.PathFindingQueueLength();
-            var budget=game.PathFindingStepsRemaining();
-            var chunks=game.RecomputedChunks();
+            var queue=snap.PfQueue;
+            var budget=snap.PfBudget;
+            var chunks=snap.RecomputedChunks;
             return $"Budget de recherche — enAttente hôte {queue} / client {peerQueue}"
                 +(queue!=peerQueue?" DIFFÉRENT":"")
                 +$", budget hôte {budget} / client {peerBudget}"
@@ -1925,7 +2231,7 @@ namespace CoopCaptain
         /// </summary>
         void HandleVehicleTable(int peerId,long frame,List<GameBridge.VehicleRow> rows)
         {
-            awaitingVehicleTable=false;vehicleTableRequestedAtFrame=-1;
+            awaitingVehicleTable=false;vehicleTableSentAtMs=0;vehicleTableRequestedAtFrame=-1;
             bool structural;int gap,turn,differing;
             var detail=game.CompareVehicleTable(rows,out structural,out gap,out turn,out differing);
             var reason=pendingVehicleReason+$" Relevé à la trame {frame} : {differing} véhicule(s), "
@@ -1966,6 +2272,7 @@ namespace CoopCaptain
             autosavesRequested++;
             if(game.RequestAutosave())
             {
+                if(Plugin.Instance!=null)Plugin.Instance.AutosaveRequested=false;
                 if(autosavesRequested<=3||autosavesRequested%20==0)
                     log($"Sauvegarde automatique synchronisée sur les deux machines à la trame {Frame} "
                         +$"(pas {game.Step}) ; total {autosavesRequested}.");
@@ -2026,14 +2333,14 @@ namespace CoopCaptain
         /// hitch. Entity counts and vehicle fingerprints are verified on every frame and catch drift
         /// long before this does, so it runs four times less often than it used to.
         /// </summary>
-        internal const int DigestInterval=2000;
+        internal const int DigestInterval=10000;
         static bool CrossesDigestBoundary(long firstFrame,int steps)
         {return (firstFrame-1)/DigestInterval!=(firstFrame+steps-1)/DigestInterval;}
-        string DescribeDigestDifference(byte[] remoteDigest)
+        string DescribeDigestDifference(HostFrameSnapshot snap,byte[] remoteDigest)
         {
-            string hostShort=BitConverter.ToString(frameHash,0,6).Replace("-","");
+            string hostShort=BitConverter.ToString(snap.Hash,0,6).Replace("-","");
             string clientShort=BitConverter.ToString(remoteDigest,0,6).Replace("-","");
-            return $"État de simulation différent à la trame {Frame} : hôte {hostShort}, client {clientShort}, {game.LastDigestEntityCount} entités, terrain {game.LastTerrainFingerprint.Combined:X16}.";
+            return $"État de simulation différent à la trame {snap.EndFrame} : hôte {hostShort}, client {clientShort}, {snap.DigestEntityCount} entités, terrain {snap.TerrainCombined:X16}.";
         }
         static string ShortHash(byte[] hash)=>BitConverter.ToString(hash,0,6).Replace("-","");
         public void ForceCheckpoint()
@@ -2115,8 +2422,8 @@ namespace CoopCaptain
             HoldingForLoad=false;
             transferReported=false;
             Running=false;snapshotOnNextFrame=false;pendingWorldPeers.Clear();
-            foreach(var peer in ActivePeers){peer.AwaitingAck=false;peer.InStep=false;peer.NextFrame=0;peer.CatchUpAcks=0;}
-            frameHistory.Clear();
+            foreach(var peer in ActivePeers){peer.PendingAcks.Clear();peer.InStep=false;peer.NextFrame=0;peer.CatchUpAcks=0;}
+            frameHistory.Clear();ResetPacingState(true);
             epoch++;pending.Clear();game.ClearLocalCommands();
             // Drop UI actions still queued at the divergence boundary before taking the reference save.
             game.Capture(true,myOwner);game.ClearLocalCommands();
@@ -2137,8 +2444,8 @@ namespace CoopCaptain
         }
         void FailFrom(Exception e){log("Détail technique : "+Failures.Detailed(e));Fail(Failures.ForUser(e));}
         public void Fail(string message)
-        {if(failed)return;failed=true;Running=false;Status=Text.T("Session arrêtée : ","Session stopped: ")+message;log(Status);Link?.Dispose();receiver?.Dispose();RestoreSidecar();}
+        {if(failed)return;failed=true;Running=false;ResetPacingState(false);remoteCursors.Clear();Status=Text.T("Session arrêtée : ","Session stopped: ")+message;log(Status);Link?.Dispose();receiver?.Dispose();RestoreSidecar();}
         public void Dispose()
-        {Link?.Dispose();Link=null;receiver?.Dispose();receiver=null;game=null;Running=Loading=false;pending.Clear();Status=Text.T("Hors ligne","Offline");RestoreSidecar();}
+        {Link?.Dispose();Link=null;receiver?.Dispose();receiver=null;game=null;Running=Loading=false;pending.Clear();ResetPacingState(false);remoteCursors.Clear();Status=Text.T("Hors ligne","Offline");RestoreSidecar();}
     }
 }
