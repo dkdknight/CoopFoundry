@@ -60,7 +60,7 @@ namespace CoopCaptain
 
         void OnDestroy()
         {
-            Plugin.StopFromOfficialLoader();
+            Plugin.StopFromBootstrap();
         }
     }
 }

@@ -108,27 +108,86 @@ namespace CoopCaptain
         /// cheap enough to send with every acknowledgement and pins a divergence to one frame and
         /// one vehicle instead of a five-hundred-frame window.
         /// </summary>
-        public long VehicleFingerprint()
+        readonly List<DynamicGroundEntity> vehicleScratch=new List<DynamicGroundEntity>(256);
+
+        /// <summary>
+        /// Computes all four per-frame vehicle/pathfinding fingerprints in a single zero-LINQ pass.
+        /// Produces bit-identical hashes to the four individual methods while avoiding 4× OrderBy allocations.
+        /// </summary>
+        public void ComputeFrameFingerprints(out long vehicles,out long motion,out long intent,out long pathFinding)
         {
             var manager=entities??(entities=resolver.Resolve<EntitiesManager>());
-            ulong hash=14695981039346656037UL;
-            foreach(var vehicle in manager.GetAllEntitiesOfType<DynamicGroundEntity>().OrderBy(x=>x.Id.Value))
+            vehicleScratch.Clear();
+            foreach(var v in manager.GetAllEntitiesOfType<DynamicGroundEntity>())vehicleScratch.Add(v);
+            vehicleScratch.Sort((a,b)=>a.Id.Value.CompareTo(b.Id.Value));
+
+            ulong hVehicles=14695981039346656037UL;
+            ulong hMotion=14695981039346656037UL;
+            ulong hIntent=14695981039346656037UL;
+            ulong hPf=14695981039346656037UL;
+
+            for(int i=0;i<vehicleScratch.Count;i++)
             {
-                Mix(ref hash,(ulong)vehicle.Id.Value);
-                Mix(ref hash,(ulong)(uint)vehicle.Position2f.X.RawValue);
-                Mix(ref hash,(ulong)(uint)vehicle.Position2f.Y.RawValue);
-                Mix(ref hash,(ulong)(uint)vehicle.Direction.Degrees.RawValue);
-                Mix(ref hash,vehicle.IsSpawned?1UL:0UL);
+                var vehicle=vehicleScratch[i];
+                ulong id=(ulong)vehicle.Id.Value;
+
+                Mix(ref hVehicles,id);
+                Mix(ref hVehicles,(ulong)(uint)vehicle.Position2f.X.RawValue);
+                Mix(ref hVehicles,(ulong)(uint)vehicle.Position2f.Y.RawValue);
+                Mix(ref hVehicles,(ulong)(uint)vehicle.Direction.Degrees.RawValue);
+                Mix(ref hVehicles,vehicle.IsSpawned?1UL:0UL);
                 var carrier=vehicle as IVehicleForCargoJob;
-                if(carrier==null)continue;
-                var cargo=carrier.Cargo;
-                Mix(ref hash,(ulong)(cargo.IsEmpty?0:1));
-                Mix(ref hash,(ulong)cargo.Quantity.Value);
-                var first=cargo;
-                Mix(ref hash,(ulong)first.Quantity.Value);
-                if(first.Product!=null)foreach(var c in first.Product.Id.ToString())Mix(ref hash,c);
+                if(carrier!=null)
+                {
+                    var cargo=carrier.Cargo;
+                    Mix(ref hVehicles,(ulong)(cargo.IsEmpty?0:1));
+                    Mix(ref hVehicles,(ulong)cargo.Quantity.Value);
+                    Mix(ref hVehicles,(ulong)cargo.Quantity.Value);
+                    if(cargo.Product!=null)
+                    {
+                        var pid=cargo.Product.Id.Value;
+                        for(int c=0;c<pid.Length;c++)Mix(ref hVehicles,pid[c]);
+                    }
+                }
+
+                var driving=vehicle as DrivingEntity;
+                var navigating=vehicle as PathFindingEntity;
+
+                if(driving!=null)
+                {
+                    Mix(ref hMotion,id);
+                    Mix(ref hMotion,(ulong)(uint)driving.Speed.Value.RawValue);
+                    Mix(ref hMotion,(ulong)(uint)driving.SteeringAngle.Degrees.RawValue);
+
+                    Mix(ref hIntent,id);
+                    var target=driving.CurrentOrLastDrivingTarget;
+                    Mix(ref hIntent,(ulong)(uint)target.X.RawValue);
+                    Mix(ref hIntent,(ulong)(uint)target.Y.RawValue);
+                    Mix(ref hIntent,driving.TargetIsTerminal?1UL:0UL);
+                    Mix(ref hIntent,(ulong)(uint)TargetTolerance(driving));
+                    Mix(ref hIntent,(ulong)(uint)RoadSegmentCount(driving));
+                    Mix(ref hIntent,DrivesBackwards(driving)?1UL:0UL);
+                    if(navigating!=null)Mix(ref hIntent,(ulong)(int)navigating.PfState);
+                }
+
+                if(navigating!=null)
+                {
+                    Mix(ref hPf,id);
+                    Mix(ref hPf,(ulong)(int)navigating.PfState);
+                    if(driving!=null)Mix(ref hPf,driving.IsDriving?1UL:0UL);
+                }
             }
-            return unchecked((long)hash);
+            MixPathFindingProgress(ref hPf);
+            vehicles=unchecked((long)hVehicles);
+            motion=unchecked((long)hMotion);
+            intent=unchecked((long)hIntent);
+            pathFinding=unchecked((long)hPf);
+        }
+
+        public long VehicleFingerprint()
+        {
+            ComputeFrameFingerprints(out long v,out _,out _,out _);
+            return v;
         }
 
         static readonly FieldInfo TargetToleranceField=AccessTools.Field(typeof(DrivingEntity),"m_targetTolerance");
@@ -797,6 +856,205 @@ namespace CoopCaptain
             }
         }
 
+#if !COOP_SERVER
+        static Type terrainCursorType,cameraControllerType,inputManagerType,inputManagerInterfaceType,globalGfxSettingsType,gameMenuControllerType;
+        static MethodInfo tryComputeCurrentPositionMethod;
+        static FieldInfo cameraControllerCameraField,controllerGroupField,controllerDisableCameraField,isInGameMenuField;
+        static PropertyInfo cameraControllerEnabledProp,activeControllersProp,controllerConfigProp;
+        object terrainCursorObj,cameraControllerObj,inputManagerObj;
+        bool cursorLookupDone,escapeMenuWasOpen;
+        readonly List<UnityEngine.EventSystems.RaycastResult> uiRaycastHits=new List<UnityEngine.EventSystems.RaycastResult>(16);
+
+        void EnsureCursorBridge()
+        {
+            if(cursorLookupDone)return;
+            cursorLookupDone=true;
+            try
+            {
+                if(terrainCursorType==null)
+                {
+                    Type iControllerType=null,configType=null;
+                    foreach(var asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        try
+                        {
+                            if(terrainCursorType==null)terrainCursorType=asm.GetType("Mafi.Unity.InputControl.TerrainCursor",false);
+                            if(cameraControllerType==null)cameraControllerType=asm.GetType("Mafi.Unity.Camera.CameraController",false);
+                            if(inputManagerType==null)inputManagerType=asm.GetType("Mafi.Unity.InputControl.UnityInputManager",false);
+                            if(inputManagerInterfaceType==null)inputManagerInterfaceType=asm.GetType("Mafi.Unity.IUnityInputMgr",false);
+                            if(iControllerType==null)iControllerType=asm.GetType("Mafi.Unity.InputControl.IUnityInputController",false);
+                            if(configType==null)configType=asm.GetType("Mafi.Unity.InputControl.ControllerConfig",false);
+                            if(globalGfxSettingsType==null)globalGfxSettingsType=asm.GetType("Mafi.Unity.GlobalGfxSettings",false);
+                            if(gameMenuControllerType==null)gameMenuControllerType=asm.GetType("Mafi.Unity.InputControl.IGameMenuController",false);
+                        }
+                        catch{}
+                        if(terrainCursorType!=null&&cameraControllerType!=null&&inputManagerType!=null
+                            &&inputManagerInterfaceType!=null&&iControllerType!=null&&configType!=null
+                            &&globalGfxSettingsType!=null&&gameMenuControllerType!=null)break;
+                    }
+                    if(globalGfxSettingsType!=null)
+                        isInGameMenuField=AccessTools.Field(globalGfxSettingsType,"s_isInGameMenu");
+                    if(terrainCursorType!=null)
+                        tryComputeCurrentPositionMethod=AccessTools.Method(terrainCursorType,"TryComputeCurrentPosition",new[]{typeof(Tile3f).MakeByRefType()});
+                    if(cameraControllerType!=null)
+                    {
+                        cameraControllerCameraField=AccessTools.Field(cameraControllerType,"Camera");
+                        cameraControllerEnabledProp=AccessTools.Property(cameraControllerType,"IsEnabled");
+                    }
+                    if(inputManagerType!=null)
+                        activeControllersProp=AccessTools.Property(inputManagerType,"ActiveControllers");
+                    if(iControllerType!=null)
+                        controllerConfigProp=AccessTools.Property(iControllerType,"Config");
+                    if(configType!=null)
+                    {
+                        controllerGroupField=AccessTools.Field(configType,"Group");
+                        controllerDisableCameraField=AccessTools.Field(configType,"DisableCameraControl");
+                    }
+                }
+                if(terrainCursorType!=null)try{terrainCursorObj=resolver.Resolve(terrainCursorType);}catch{}
+                if(cameraControllerType!=null)try{cameraControllerObj=resolver.Resolve(cameraControllerType);}catch{}
+                if(inputManagerInterfaceType!=null)try{inputManagerObj=resolver.Resolve(inputManagerInterfaceType);}catch{}
+                if(inputManagerObj==null&&inputManagerType!=null)try{inputManagerObj=resolver.Resolve(inputManagerType);}catch{}
+                if(inputManagerObj!=null&&activeControllersProp==null)
+                    activeControllersProp=AccessTools.Property(inputManagerObj.GetType(),"ActiveControllers");
+            }
+            catch(Exception e){trace?.Invoke("[cursor] Pont curseur indisponible : "+e.GetBaseException().Message);}
+        }
+
+        bool IsGameMenuOpen()
+        {
+            EnsureCursorBridge();
+            try
+            {
+                if(isInGameMenuField!=null&&(bool)isInGameMenuField.GetValue(null))return true;
+                if(inputManagerObj!=null&&activeControllersProp!=null)
+                {
+                    var active=activeControllersProp.GetValue(inputManagerObj,null) as System.Collections.IEnumerable;
+                    if(active!=null)
+                        foreach(var controller in active)
+                        {
+                            if(controller==null)continue;
+                            if(gameMenuControllerType!=null&&gameMenuControllerType.IsInstanceOfType(controller))
+                                return true;
+                            var name=controller.GetType().FullName;
+                            if(name!=null&&name.IndexOf("EscapeMenu",StringComparison.Ordinal)>=0)
+                                return true;
+                        }
+                }
+            }
+            catch{}
+            return false;
+        }
+
+        bool IsFullscreenUiOpen()
+        {
+            EnsureCursorBridge();
+            if(inputManagerObj==null||activeControllersProp==null||controllerConfigProp==null)return false;
+            try
+            {
+                var active=activeControllersProp.GetValue(inputManagerObj,null) as System.Collections.IEnumerable;
+                if(active==null)return false;
+                foreach(var controller in active)
+                {
+                    if(controller==null)continue;
+                    var config=controllerConfigProp.GetValue(controller,null);
+                    if(config==null)continue;
+                    if(controllerDisableCameraField!=null&&(bool)controllerDisableCameraField.GetValue(config))
+                        return true;
+                    if(controllerGroupField!=null)
+                    {
+                        var group=controllerGroupField.GetValue(config);
+                        if(group!=null&&string.Equals(group.ToString(),"WindowFullscreen",StringComparison.Ordinal))
+                            return true;
+                    }
+                }
+            }
+            catch{}
+            return false;
+        }
+
+        bool IsScreenPointOverUi(float unityScreenX,float unityScreenY)
+        {
+            try
+            {
+                var es=UnityEngine.EventSystems.EventSystem.current;
+                if(es==null)return false;
+                uiRaycastHits.Clear();
+                var data=new UnityEngine.EventSystems.PointerEventData(es)
+                {
+                    position=new UnityEngine.Vector2(unityScreenX,unityScreenY),
+                };
+                es.RaycastAll(data,uiRaycastHits);
+                return uiRaycastHits.Count>0;
+            }
+            catch{return false;}
+        }
+
+        bool IsGameCameraActive(out UnityEngine.Camera camera)
+        {
+            camera=null;
+            EnsureCursorBridge();
+            if(cameraControllerObj==null||cameraControllerCameraField==null)return false;
+            try
+            {
+                if(cameraControllerEnabledProp!=null&&!(bool)cameraControllerEnabledProp.GetValue(cameraControllerObj,null))
+                    return false;
+                camera=cameraControllerCameraField.GetValue(cameraControllerObj) as UnityEngine.Camera;
+                return camera!=null&&camera.isActiveAndEnabled;
+            }
+            catch{return false;}
+        }
+
+        public bool TryGetCursorTile(out float x,out float y,out float z)
+        {
+            x=y=z=0f;
+            if(!UnityEngine.Application.isFocused)return false;
+            if(IsFullscreenUiOpen())return false;
+            if(!IsGameCameraActive(out _))return false;
+            if(terrainCursorObj==null||tryComputeCurrentPositionMethod==null)return false;
+            var mouse=UnityEngine.Input.mousePosition;
+            if(mouse.x<0||mouse.y<0||mouse.x>UnityEngine.Screen.width||mouse.y>UnityEngine.Screen.height)return false;
+            // Do not broadcast terrain position while the player is mousing over menus or UI windows.
+            try
+            {
+                var es=UnityEngine.EventSystems.EventSystem.current;
+                if(es!=null&&es.IsPointerOverGameObject())return false;
+            }
+            catch{}
+            try
+            {
+                var args=new object[]{default(Tile3f)};
+                if(!(bool)tryComputeCurrentPositionMethod.Invoke(terrainCursorObj,args))return false;
+                var tile=(Tile3f)args[0];
+                x=tile.X.ToFloat();y=tile.Y.ToFloat();z=tile.Z.ToFloat();
+                return !float.IsNaN(x)&&!float.IsNaN(y)&&!float.IsNaN(z)
+                    &&!float.IsInfinity(x)&&!float.IsInfinity(y)&&!float.IsInfinity(z);
+            }
+            catch{return false;}
+        }
+
+        public bool TryProjectTileToScreen(float tileX,float tileY,float tileZ,out float screenX,out float screenY)
+        {
+            screenX=screenY=0f;
+            if(IsFullscreenUiOpen())return false;
+            if(!IsGameCameraActive(out var camera))return false;
+            try
+            {
+                // Mafi.Unity.UnityExtensions.ToVector3(Tile3f): new Vector3(X, Z, Y) * 2f.
+                var world=new UnityEngine.Vector3(tileX*2f,tileZ*2f+0.35f,tileY*2f);
+                var sp=camera.WorldToScreenPoint(world);
+                if(sp.z<=0.1f)return false;
+                if(sp.x<-40f||sp.y<-40f||sp.x>UnityEngine.Screen.width+40f||sp.y>UnityEngine.Screen.height+40f)return false;
+                // Hide the remote cursor behind any open in-game UI window (ship/research/inspector/bars).
+                if(IsScreenPointOverUi(sp.x,sp.y))return false;
+                screenX=sp.x;
+                screenY=UnityEngine.Screen.height-sp.y;
+                return true;
+            }
+            catch{return false;}
+        }
+#endif
+
         static void Mix(ref ulong hash,ulong value)
         {
             unchecked{hash^=value;hash*=1099511628211UL;}
@@ -864,40 +1122,44 @@ namespace CoopCaptain
             Wait.Invoke(Runner,null);Background.SetValue(Runner,false,null);
         }
         /// <summary>
-        /// Runs between authoritative steps. It used to call only the input and render passes, which
-        /// never advance GameRunner's clock, so the interpolation parameter the renderer uses to
-        /// place moving entities stayed frozen and vehicles jumped from one simulation position to
-        /// the next. Feeding a delta small enough to keep GameRunner below its sim-update threshold
-        /// advances that clock — and nothing else — so vehicles glide between steps the way they do
-        /// in single player.
+        /// Runs between authoritative steps. Advances GameRunner's interpolation clock at the true
+        /// visual speed (<c>dt * speed</c>) in exact Fix32 arithmetic while staying strictly below
+        /// <c>SimUpdateDurationMs</c> so no simulation step can ever fire here. Without the speed
+        /// factor, x2/x3 only interpolated 33–50% of each step and jumped the rest on every tick.
         /// </summary>
-        public void IdleUi()
+        public void IdleUi(float visualSpeedMult=-1f)
         {
-            if(!idleInterpolationBroken)
+            if(!idleInterpolationBroken&&!Paused)
             {
-                float available=SimUpdateDurationMs-AccumulatedMs-1f;
-#if COOP_SERVER
-                // The dedicated server has no Unity clock and draws nothing.
-                float wanted=16f;
-#else
-                float wanted=Math.Max(1f,UnityEngine.Time.unscaledDeltaTime*1000f);
-#endif
-                float delta=Math.Min(wanted,available);
-                if(delta>=0.5f)
+                var durationFix=(Fix32)SimUpdateDuration.GetValue(Runner,null);
+                var accumFix=(Fix32)TimeSinceSimUpdate.GetValue(Runner);
+                var availableFix=durationFix-accumFix-0.5f.ToFix32();
+                if(availableFix.RawValue>=256)
                 {
-                    int before=Step;
-                    NextUpdateDeltaMs=delta.ToFix32();
-                    Update.Invoke(Runner,new object[]{NextUpdateDeltaMs});
-                    if(Step!=before)
+#if COOP_SERVER
+                    float dtMs=16f;
+#else
+                    float dtMs=Math.Min(100f,Math.Max(0.5f,UnityEngine.Time.unscaledDeltaTime*1000f));
+#endif
+                    float speed=visualSpeedMult>0f?visualSpeedMult:Math.Max(1,Sim.SimSpeedMult);
+                    var wantedFix=(dtMs*speed).ToFix32();
+                    var deltaFix=wantedFix<availableFix?wantedFix:availableFix;
+                    if(deltaFix.RawValue>=256)
                     {
-                        // Must never happen: only Run may advance the simulation. If the engine ever
-                        // steps here the peers would drift apart silently, so interpolation is given
-                        // up rather than risked.
-                        idleInterpolationBroken=true;
-                        trace?.Invoke($"[rendu] Un pas de simulation a eu lieu hors du lot autoritaire ({before} → {Step}). "
-                            +"Interpolation d'attente désactivée pour préserver la synchronisation.");
+                        int before=Step;
+                        NextUpdateDeltaMs=deltaFix;
+                        Update.Invoke(Runner,new object[]{NextUpdateDeltaMs});
+                        if(Step!=before)
+                        {
+                            // Must never happen: only Run may advance the simulation. If the engine ever
+                            // steps here the peers would drift apart silently, so interpolation is given
+                            // up rather than risked.
+                            idleInterpolationBroken=true;
+                            trace?.Invoke($"[rendu] Un pas de simulation a eu lieu hors du lot autoritaire ({before} → {Step}). "
+                                +"Interpolation d'attente désactivée pour préserver la synchronisation.");
+                        }
+                        return;
                     }
-                    return;
                 }
             }
             Input.Invoke(Runner,null);Render.Invoke(Runner,null);
@@ -928,6 +1190,13 @@ namespace CoopCaptain
         /// </summary>
         public List<Command> Capture(bool host,byte owner=255)
         {
+#if !COOP_SERVER
+            bool escapeMenuOpen=!host&&IsGameMenuOpen();
+            bool escapeMenuJustClosed=escapeMenuWasOpen&&!escapeMenuOpen;
+            escapeMenuWasOpen=escapeMenuOpen;
+#else
+            bool escapeMenuOpen=false,escapeMenuJustClosed=false;
+#endif
             var queue=(Lyst<IInputCommand>)QueueField.GetValue(scheduler);
             var result=new List<Command>();
             int budget=CaptureByteBudget;
@@ -951,25 +1220,37 @@ namespace CoopCaptain
                 // both peers and persist that pause inside the next recovery save.
                 if(!host&&(cmd is SetSimPauseStateCmd||cmd is GameSpeedChangeCmd))
                 {
-                    // A speed button (not a pause: the Escape menu pauses too) is remembered so that
-                    // Session can ask the host for it, if the host allows that.
                     if(cmd is GameSpeedChangeCmd speedCmd)speedRequest=speedCmd.NewSpeedMultiplier;
-                    // Play pressed: only a resume is remembered, never a pause.
-                    if(cmd is SetSimPauseStateCmd pauseCmd&&!pauseCmd.IsPaused)resumeRequest=true;
-                    trace?.Invoke($"[cmd] ABANDONNÉE (pause/vitesse côté client) | pas={Step} | {CommandLog.Describe(cmd)}");
+                    if(cmd is SetSimPauseStateCmd pauseCmd)
+                    {
+                        // Forward deliberate pause/resume clicks (Space / HUD button) to the host,
+                        // while still ignoring automatic pause/resume caused by opening/closing the
+                        // local Escape menu so one player opening Settings does not freeze everyone.
+                        if(pauseCmd.IsPaused)
+                        {
+                            if(!escapeMenuOpen)pauseRequest=1;
+                        }
+                        else
+                        {
+                            if(!escapeMenuJustClosed)pauseRequest=-1;
+                        }
+                    }
+                    trace?.Invoke($"[cmd] ABANDONNÉE (pause/vitesse côté client, esc={escapeMenuOpen}/{escapeMenuJustClosed}) | pas={Step} | {CommandLog.Describe(cmd)}");
                     continue;
                 }
-                // Tutorial messages belong to each player: the game shows one only to someone who has
-                // not seen it yet, on any island, and remembers that on their own computer. So the
-                // host may simply not have the message a guest just read, and sending "mark it read"
-                // made the host fail where the guest succeeded - a result difference, and a full
-                // reload for everyone, each time a tutorial was closed. It stays on this player's
-                // game, played at the next step like any local-only action.
-                if(cmd is Mafi.Core.Messages.MarkMessageAsReadCmd)
+                // Tutorial messages and UI message notifications (tutorials, ship exploration results,
+                // research finished, refugees, etc.) belong to each player: MessagesManager adds
+                // NewMessageNotification based on each player's local tutorial progress tracker, and
+                // MarkMessageAsReadCmd removes notifications locally, so MessageNotificationId counters
+                // and active notification lists diverge between host and client. Sending either command
+                // over the network causes "Message with id N could not be found" mismatches and false
+                // resyncs whenever any player dismisses an event or tutorial notification.
+                if(cmd is Mafi.Core.Messages.MarkMessageAsReadCmd
+                    || cmd is Mafi.Core.MessageNotifications.MessageNotificationDismissCmd)
                 {
                     if(localDerivedCommands.Count>=Wire.MaxCommandsPerFrame)throw new InvalidDataException("Trop de commandes dérivées en attente.");
                     localDerivedCommands.Add(cmd);
-                    trace?.Invoke($"[cmd] LOCALE (message propre à ce joueur) | pas={Step} | {CommandLog.Describe(cmd)}");
+                    trace?.Invoke($"[cmd] LOCALE (message/notification propre à ce joueur) | pas={Step} | {CommandLog.Describe(cmd)}");
                     continue;
                 }
                 TraceCommand(cmd,true);
@@ -1052,6 +1333,82 @@ namespace CoopCaptain
             foreach(var entry in ready)trackedCommands.Remove(entry.Key);
         }
 
+        /// <summary>Snapshot of commands processed during one host frame, for pipelined Ack checks.</summary>
+        internal sealed class FrameCommandResults
+        {
+            public readonly Dictionary<string,IInputCommand> Processed=new Dictionary<string,IInputCommand>();
+        }
+
+        /// <summary>
+        /// Drains all commands finished up to this frame boundary into an immutable snapshot.
+        /// Mirrors processed state onto the host's live UI commands immediately so cut/paste tools respond
+        /// without waiting for remote peers, while letting multiple frames stay in flight concurrently.
+        /// </summary>
+        internal FrameCommandResults CaptureProcessedResults()
+        {
+            var snap=new FrameCommandResults();
+            List<string> done=null;
+            foreach(var entry in trackedCommands)
+            {
+                if(!entry.Value.Input.IsProcessed)continue;
+                MirrorProcessedState(entry.Value);
+                snap.Processed.Add(entry.Key,entry.Value.Input);
+                if(done==null)done=new List<string>();
+                done.Add(entry.Key);
+            }
+            if(done!=null)foreach(var key in done)trackedCommands.Remove(key);
+            return snap;
+        }
+
+        /// <summary>
+        /// Compares a peer's Ack command results against the exact snapshot captured when the host
+        /// finished that frame. Does not mutate <paramref name="expected"/>, so multiple peers can be
+        /// verified against the same frame snapshot independently.
+        /// </summary>
+        internal string CompareFrameResults(BinaryReader reader,FrameCommandResults expected)
+        {
+            int count=reader.ReadInt32();
+            if(count<0||count>Wire.MaxCommandsPerFrame*4)throw new InvalidDataException("Nombre de résultats invalide.");
+            int expectedCount=expected?.Processed.Count??0;
+            string mismatch=count==expectedCount?null:$"Nombre de résultats disponibles différent : hôte {expectedCount}, client {count}.";
+            for(int i=0;i<count;i++)
+            {
+                byte owner=reader.ReadByte();long id=reader.ReadInt64();var key=CommandKey(owner,id);
+                int size=reader.ReadInt32();
+                if(size<=0||size>262144)throw new InvalidDataException("Résultat de commande invalide.");
+                var remoteBytes=Wire.Exact(reader.BaseStream,size);
+                var remote=DecodeProcessed(remoteBytes);
+                if(expected==null||!expected.Processed.TryGetValue(key,out var local))
+                    mismatch=mismatch??$"Résultat client inconnu pour la commande {owner}:{id}.";
+                else
+                {
+                    trace?.Invoke($"[cmd] RÉSULTAT HÔTE {owner}:{id} | pas={Step} | {local.GetType().FullName} | hôte : {CommandLog.Result(local)} | client : {CommandLog.Result(remote)}");
+                    if(!local.IsProcessed)mismatch=mismatch??$"Commande {local.GetType().Name} traitée uniquement par le client.";
+                    else if(remote.GetType()!=local.GetType())mismatch=mismatch??$"Type de résultat différent pour la commande {owner}:{id}.";
+                    else if(remote.ProcessedAtStep.Value!=local.ProcessedAtStep.Value)
+                        mismatch=mismatch??$"Pas de traitement différent pour {local.GetType().Name} : hôte {local.ProcessedAtStep.Value}, client {remote.ProcessedAtStep.Value}.";
+                    else if(remote.ResultSet!=local.ResultSet)mismatch=mismatch??$"Résultat absent sur un joueur pour {local.GetType().Name}.";
+                    else if(remote.ResultSet&&(!local.ResultEqualTo(remote)||local.HasError!=remote.HasError||local.ErrorMessage!=remote.ErrorMessage))
+                    {
+                        var localBytes=EncodeProcessed(local);
+                        if(local is Mafi.Core.MessageNotifications.MessageNotificationDismissCmd)
+                            trace?.Invoke($"[cmd] ÉCART IGNORÉ (notification UI locale) {owner}:{id} | "
+                                +$"hôte '{ResultText(local)}', client '{ResultText(remote)}' ; aucune reprise.");
+                        else if(Wire.Equal(localBytes,remoteBytes))
+                            trace?.Invoke($"[cmd] RÉSULTATS IDENTIQUES OCTET À OCTET {owner}:{id} | "
+                                +$"{local.GetType().Name} | l'égalité du jeu les dit différents (résultat "
+                                +"sans égalité de valeur) ; aucune reprise.");
+                        else
+                            mismatch=mismatch??$"Résultat différent pour {local.GetType().Name} : "
+                                +$"hôte '{ResultText(local)}', client '{ResultText(remote)}' "
+                                +$"({localBytes.Length} octets contre {remoteBytes.Length}, "
+                                +$"sha hôte {Describe(localBytes)}, sha client {Describe(remoteBytes)}).";
+                    }
+                }
+            }
+            return mismatch;
+        }
+
         /// <summary>
         /// Checks one player's command results against the host's own.
         ///
@@ -1100,7 +1457,10 @@ namespace CoopCaptain
                         // it is believed. Identical bytes mean identical results, whatever Equals
                         // says about the two objects holding them.
                         var localBytes=EncodeProcessed(local);
-                        if(Wire.Equal(localBytes,remoteBytes))
+                        if(local is Mafi.Core.MessageNotifications.MessageNotificationDismissCmd)
+                            trace?.Invoke($"[cmd] ÉCART IGNORÉ (notification UI locale) {owner}:{id} | "
+                                +$"hôte '{ResultText(local)}', client '{ResultText(remote)}' ; aucune reprise.");
+                        else if(Wire.Equal(localBytes,remoteBytes))
                             trace?.Invoke($"[cmd] RÉSULTATS IDENTIQUES OCTET À OCTET {owner}:{id} | "
                                 +$"{local.GetType().Name} | l'égalité du jeu les dit différents (résultat "
                                 +"sans égalité de valeur) ; aucune reprise.");
@@ -1276,7 +1636,7 @@ namespace CoopCaptain
         {
             using(var m=new MemoryStream(bytes,false))
             {
-                var r=new BlobReader(m,331,serializers.SpecialSerializersForGame);
+                var r=new BlobReader(m,RuntimeChecks.CurrentSaveVersion,serializers.SpecialSerializersForGame);
                 var input=r.ReadGenericAs<IInputCommand>();
                 if(input==null||!Allowed(input.GetType()))throw new InvalidDataException("Type de résultat de commande interdit.");
                 r.FinalizeLoading(resolver);
@@ -1311,7 +1671,7 @@ namespace CoopCaptain
             // It must not be exposed as an unauthenticated Internet deserialization endpoint.
             using(var m=new MemoryStream(bytes,false))
             {
-                var r=new BlobReader(m,331,serializers.SpecialSerializersForGame);
+                var r=new BlobReader(m,RuntimeChecks.CurrentSaveVersion,serializers.SpecialSerializersForGame);
                 var input=r.ReadGenericAs<IInputCommand>();
                 if(input==null||!Allowed(input.GetType()))throw new InvalidDataException("Type de commande interdit.");
                 r.FinalizeLoading(resolver);
@@ -1442,7 +1802,7 @@ namespace CoopCaptain
                 LastDigestEntityCount=entities.Length;LastTerrainFingerprint=terrainFingerprint;
                 using(var sha=SHA256.Create())
                 {
-                    var digest=sha.ComputeHash(raw.ToArray());
+                    var digest=sha.ComputeHash(lastProjection);
                     timer.Stop();
                     trace?.Invoke($"Contrôle déterministe calculé en {timer.ElapsedMilliseconds} ms ({entities.Length} entités, terrain {terrainFingerprint.Combined:X16}).");
                     return digest;
@@ -1541,49 +1901,91 @@ namespace CoopCaptain
             ModShims.ResetVolatileState();
         }
 
-        // ---- The last stretch of every vehicle's life, kept so a divergence can be traced to its first step ----
+        // ---- The last stretch of every vehicle's life, kept in a zero-alloc ring buffer ----
         const int HistorySteps=64;
-        readonly Queue<string> history=new Queue<string>();
+        struct VehicleHistoryEntry
+        {
+            public int Step,Id,PosX,PosY,Dir;
+            public bool HasDriving;
+            public int Speed,TargetX,TargetY;
+            public bool IsDriving,TargetIsTerminal;
+            public bool HasNav;
+            public int PfState;
+            public bool IsStuck;
+            public bool HasExcavator;
+            public int ExcavatorState;
+            public bool HasCargo;
+            public int CargoLots,CargoQty;
+            public Mafi.Core.Prototypes.Proto.ID ProtoId;
+        }
+        sealed class HistorySlot
+        {
+            public readonly List<VehicleHistoryEntry> Rows=new List<VehicleHistoryEntry>(64);
+        }
+        readonly HistorySlot[] historyRing=new HistorySlot[HistorySteps];
+        int historyWriteIndex,historyCount;
 
-        /// <summary>
-        /// Notes, for one step, what every vehicle is doing: where, which way, how fast, what it is
-        /// navigating, what it is aiming at, what it carries. Detection only fires once the two
-        /// peers already disagree; this is what lets the dump say which vehicle changed first and
-        /// in which field, which is the one thing a single snapshot cannot.
-        /// </summary>
         void RecordHistory()
         {
             try
             {
                 var manager=entities??(entities=resolver.Resolve<EntitiesManager>());
-                var sb=new System.Text.StringBuilder(32768);
-                foreach(var vehicle in manager.GetAllEntitiesOfType<DynamicGroundEntity>().OrderBy(x=>x.Id.Value))
+                vehicleScratch.Clear();
+                foreach(var v in manager.GetAllEntitiesOfType<DynamicGroundEntity>())vehicleScratch.Add(v);
+                vehicleScratch.Sort((a,b)=>a.Id.Value.CompareTo(b.Id.Value));
+
+                var slot=historyRing[historyWriteIndex];
+                if(slot==null){slot=new HistorySlot();historyRing[historyWriteIndex]=slot;}
+                slot.Rows.Clear();
+                int step=Step;
+                for(int i=0;i<vehicleScratch.Count;i++)
                 {
+                    var vehicle=vehicleScratch[i];
                     var driving=vehicle as DrivingEntity;
                     var nav=vehicle as PathFindingEntity;
                     var carrier=vehicle as IVehicleForCargoJob;
                     var excavator=vehicle as Excavator;
-                    sb.Append(Step).Append('	').Append(vehicle.Id.Value).Append('	').Append(vehicle.Prototype.Id.ToString()).Append('	')
-                      .Append(vehicle.Position2f.X.RawValue).Append('	').Append(vehicle.Position2f.Y.RawValue).Append('	')
-                      .Append(vehicle.Direction.Degrees.RawValue).Append('	');
+                    var row=new VehicleHistoryEntry
+                    {
+                        Step=step,
+                        Id=vehicle.Id.Value,
+                        ProtoId=vehicle.Prototype.Id,
+                        PosX=vehicle.Position2f.X.RawValue,
+                        PosY=vehicle.Position2f.Y.RawValue,
+                        Dir=vehicle.Direction.Degrees.RawValue,
+                    };
                     if(driving!=null)
                     {
                         var target=driving.CurrentOrLastDrivingTarget;
-                        sb.Append(driving.Speed.Value.RawValue).Append('	').Append(driving.IsDriving?1:0).Append('	')
-                          .Append(target.X.RawValue).Append('	').Append(target.Y.RawValue).Append('	').Append(driving.TargetIsTerminal?1:0).Append('	');
+                        row.HasDriving=true;
+                        row.Speed=driving.Speed.Value.RawValue;
+                        row.IsDriving=driving.IsDriving;
+                        row.TargetX=target.X.RawValue;
+                        row.TargetY=target.Y.RawValue;
+                        row.TargetIsTerminal=driving.TargetIsTerminal;
                     }
-                    else sb.Append("					");
-                    sb.Append(nav==null?"":nav.PfState.ToString()).Append('	').Append(nav!=null&&nav.IsStuck?1:0).Append('	')
-                      .Append(excavator==null?"":excavator.State.ToString()).Append('	');
+                    if(nav!=null)
+                    {
+                        row.HasNav=true;
+                        row.PfState=(int)nav.PfState;
+                        row.IsStuck=nav.IsStuck;
+                    }
+                    if(excavator!=null)
+                    {
+                        row.HasExcavator=true;
+                        row.ExcavatorState=(int)excavator.State;
+                    }
                     if(carrier!=null)
                     {
                         var cargo=carrier.Cargo;
-                        sb.Append((cargo.IsEmpty?0:1)).Append('	').Append(cargo.Quantity.Value).Append('	').Append(cargo.Quantity.Value);
+                        row.HasCargo=true;
+                        row.CargoLots=cargo.IsEmpty?0:1;
+                        row.CargoQty=cargo.Quantity.Value;
                     }
-                    sb.Append('\n');
+                    slot.Rows.Add(row);
                 }
-                history.Enqueue(sb.ToString());
-                while(history.Count>HistorySteps)history.Dequeue();
+                historyWriteIndex=(historyWriteIndex+1)%HistorySteps;
+                if(historyCount<HistorySteps)historyCount++;
             }
             catch{}
         }
@@ -1592,8 +1994,30 @@ namespace CoopCaptain
         {
             try
             {
-                var header="step	id	prototype	x	y	dir	speed	driving	targetX	targetY	terminal	nav	stuck	excavator	lots	cargo	first\n";
-                File.WriteAllText(path,header+string.Concat(history));
+                var sb=new System.Text.StringBuilder(65536);
+                sb.Append("step\tid\tprototype\tx\ty\tdir\tspeed\tdriving\ttargetX\ttargetY\tterminal\tnav\tstuck\texcavator\tlots\tcargo\tfirst\n");
+                int start=(historyWriteIndex-historyCount+HistorySteps)%HistorySteps;
+                for(int s=0;s<historyCount;s++)
+                {
+                    var slot=historyRing[(start+s)%HistorySteps];
+                    if(slot==null)continue;
+                    for(int i=0;i<slot.Rows.Count;i++)
+                    {
+                        var r=slot.Rows[i];
+                        sb.Append(r.Step).Append('\t').Append(r.Id).Append('\t').Append(r.ProtoId.ToString()).Append('\t')
+                          .Append(r.PosX).Append('\t').Append(r.PosY).Append('\t').Append(r.Dir).Append('\t');
+                        if(r.HasDriving)
+                            sb.Append(r.Speed).Append('\t').Append(r.IsDriving?1:0).Append('\t')
+                              .Append(r.TargetX).Append('\t').Append(r.TargetY).Append('\t').Append(r.TargetIsTerminal?1:0).Append('\t');
+                        else sb.Append("\t\t\t\t\t");
+                        sb.Append(r.HasNav?DescribePfState(r.PfState):"").Append('\t').Append(r.HasNav&&r.IsStuck?1:0).Append('\t')
+                          .Append(r.HasExcavator?r.ExcavatorState.ToString():"").Append('\t');
+                        if(r.HasCargo)
+                            sb.Append(r.CargoLots).Append('\t').Append(r.CargoQty).Append('\t').Append(r.CargoQty);
+                        sb.Append('\n');
+                    }
+                }
+                File.WriteAllText(path,sb.ToString());
             }
             catch{}
         }
@@ -1603,21 +2027,11 @@ namespace CoopCaptain
         internal int StepsNeedingRetry { get; private set; }
 
         /// <summary>
-        /// Advances the simulation by exactly one step.
-        ///
-        /// GameRunner does not count updates: it banks the delta it is given and steps once the bank
-        /// reaches its threshold. One update sized to reach that threshold therefore USUALLY yields
-        /// one step — but on a freshly loaded game the bank is empty and the sum lands exactly on the
-        /// boundary rather than over it, and nothing moves. One step is silently lost.
-        ///
-        /// That cost nothing while every machine loaded its save at the same moment and lost the same
-        /// step. It broke the instant one player loaded alone — joining a game in progress, or being
-        /// put back in step — because the host's bank was warm and the joiner's was not: the joiner
-        /// arrived one step behind and was sent away to be recovered again, forever.
-        ///
-        /// So the step is asked for until it actually happens, rather than assumed.
+        /// Advances the simulation by exactly one step using exact Fix32 delta arithmetic,
+        /// optionally carrying sub-frame overshoot (<paramref name="carrySimMs"/>) into the new
+        /// step's interpolation bank so vehicle motion stays free of frame-rate beat jitter.
         /// </summary>
-        public void Run()
+        public void Run(float carrySimMs=0f)
         {
             inSimStep=true;
             try
@@ -1628,7 +2042,16 @@ namespace CoopCaptain
                 var attempts=Paused?1:MaxUpdatesPerStep;
                 for(int attempt=1;attempt<=attempts;attempt++)
                 {
-                    NextUpdateDeltaMs=Math.Max(1f,SimUpdateDurationMs-AccumulatedMs).ToFix32();
+                    var durationFix=(Fix32)SimUpdateDuration.GetValue(Runner,null);
+                    var accumFix=(Fix32)TimeSinceSimUpdate.GetValue(Runner);
+                    var neededFix=durationFix-accumFix;
+                    if(neededFix.RawValue<=0)neededFix=Fix32.FromRaw(1);
+                    if(attempt==1&&!Paused&&carrySimMs>0.25f)
+                    {
+                        var carryFix=Math.Min(carrySimMs,80f).ToFix32();
+                        NextUpdateDeltaMs=neededFix+carryFix;
+                    }
+                    else NextUpdateDeltaMs=neededFix;
                     Update.Invoke(Runner,new object[]{NextUpdateDeltaMs});
                     Wait.Invoke(Runner,null);
                     if(Step==before)continue;
@@ -1746,9 +2169,9 @@ namespace CoopCaptain
         int speedRequest;
         /// <summary>The last speed a joining player asked for with the game's own buttons since the previous call, or 0.</summary>
         public int TakeSpeedRequest(){var wanted=speedRequest;speedRequest=0;return wanted;}
-        bool resumeRequest;
-        /// <summary>Whether a joining player pressed play since the previous call.</summary>
-        public bool TakeResumeRequest(){var wanted=resumeRequest;resumeRequest=false;return wanted;}
+        int pauseRequest;
+        /// <summary>1 when a joining player requested pause, -1 when they requested resume, 0 otherwise.</summary>
+        public int TakePauseRequest(){var wanted=pauseRequest;pauseRequest=0;return wanted;}
         internal IInputCommand QueueTestCommand(IInputCommand command)=>scheduler.ScheduleInputCmd(command);
     }
 }

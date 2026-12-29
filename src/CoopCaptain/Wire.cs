@@ -7,7 +7,7 @@ using System.Text;
 
 namespace CoopCaptain
 {
-    public enum Kind : byte { SaveBegin=1, SaveChunk, SaveEnd, Ready, Start, Commands, Frame, Ack, Resync, Ping, Pong, Goodbye, Chat, DiagnosticRequest, VehicleTableRequest, VehicleTable, Marker, Sidecar }
+    public enum Kind : byte { SaveBegin=1, SaveChunk, SaveEnd, Ready, Start, Commands, Frame, Ack, Resync, Ping, Pong, Goodbye, Chat, DiagnosticRequest, VehicleTableRequest, VehicleTable, Marker, Sidecar, Cursor }
 
     // No type names, object deserializers or filenames are accepted by this transport.
     public sealed class Wire : IDisposable
@@ -164,8 +164,12 @@ namespace CoopCaptain
                 var iv=Random(16);var cipher=Crypt(plain,sendEncryptionKey,iv,true);var body=Join(iv,cipher);
                 if(body.Length>MaxFrame)throw new InvalidDataException(Text.T("Message chiffré trop grand.","Encrypted message too large."));
                 var length=BitConverter.GetBytes(body.Length);var mac=Mac(sendAuthenticationKey,body);
-                stream.Write(length,0,4);stream.Write(body,0,body.Length);stream.Write(mac,0,mac.Length);stream.Flush();
-                BytesSent+=4+body.Length+mac.Length;
+                var packet=new byte[4+body.Length+mac.Length];
+                Buffer.BlockCopy(length,0,packet,0,4);
+                Buffer.BlockCopy(body,0,packet,4,body.Length);
+                Buffer.BlockCopy(mac,0,packet,4+body.Length,mac.Length);
+                stream.Write(packet,0,packet.Length);stream.Flush();
+                BytesSent+=packet.Length;
             }
         }
         public (Kind kind,byte[] data) Receive()

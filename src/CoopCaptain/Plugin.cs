@@ -28,6 +28,7 @@ namespace CoopCaptain
         internal static string GameRoot=>Path.GetDirectoryName(Application.dataPath);
         internal static string ModRoot {get;private set;}
         static GameObject bootstrapObject;
+        static bool startedFromBootstrap;
         internal Session Session;
         // Every patch this mod installs carries this id, and removing them asks for that same id.
         // UnpatchSelf() would read better but exists only in HarmonyX, the fork BepInEx bundles;
@@ -62,7 +63,8 @@ namespace CoopCaptain
         string[] saves=Array.Empty<string>();
         bool showSaves;
         GUIStyle serverButtonStyle,smallStyle,tabStyle,openButtonStyle;
-        GUIStyle windowStyle,titleStyle,sectionStyle,labelStyle,mutedStyle,statusStyle,warningStyle,errorStyle,buttonStyle,fieldStyle,infoStyle,separatorStyle,noticeStyle,noticeBoxStyle,countStyle,toggleStyle,okStyle;
+        GUIStyle windowStyle,titleStyle,sectionStyle,labelStyle,mutedStyle,statusStyle,warningStyle,errorStyle,buttonStyle,fieldStyle,infoStyle,separatorStyle,noticeStyle,noticeBoxStyle,countStyle,toggleStyle,okStyle,cursorNameStyle;
+        Texture2D cursorArrowTexture;
         readonly List<Texture2D> uiTextures=new List<Texture2D>();
 
         /// <summary>
@@ -103,6 +105,7 @@ namespace CoopCaptain
         }
         public static void StartFromBootstrap(string modRoot)
         {
+            startedFromBootstrap=true;
             ModRoot=modRoot;
             Start();
         }
@@ -114,7 +117,20 @@ namespace CoopCaptain
             bootstrapObject.AddComponent<Plugin>();
         }
         public static void StopFromOfficialLoader()
-        {if(bootstrapObject!=null)Destroy(bootstrapObject);bootstrapObject=null;}
+        {
+            // When launched via BepInEx bootstrap, scene unloads (including resync reloads) dispose
+            // CoopCaptainMod from AppData\...\Mods\CoopFoundry. Destroying bootstrapObject there
+            // killed the active multiplayer session right in the middle of a resync.
+            if(startedFromBootstrap)return;
+            if(bootstrapObject!=null)Destroy(bootstrapObject);
+            bootstrapObject=null;
+        }
+        public static void StopFromBootstrap()
+        {
+            startedFromBootstrap=false;
+            if(bootstrapObject!=null)Destroy(bootstrapObject);
+            bootstrapObject=null;
+        }
         void Awake()
         {
             Instance=this;
@@ -131,7 +147,11 @@ namespace CoopCaptain
             var logs=Path.Combine(GameRoot,"CoopCaptain","logs");Directory.CreateDirectory(logs);
             Text.UseSettingsFolder(Path.Combine(GameRoot,"CoopCaptain"));
             sessionLogPath=Path.Combine(logs,$"session-{System.Diagnostics.Process.GetCurrentProcess().Id}-{DateTime.UtcNow:yyyyMMdd-HHmmss}.log");
-            Session=new Session(Path.Combine(GameRoot,"CoopCaptain","sessions"),LogSession){SmoothPace=PlayerPrefs.GetInt("CoopCaptain.SmoothPace",1)!=0};
+            Session=new Session(Path.Combine(GameRoot,"CoopCaptain","sessions"),LogSession)
+            {
+                SmoothPace=PlayerPrefs.GetInt("CoopCaptain.SmoothPace",1)!=0,
+                ShowCursors=PlayerPrefs.GetInt("CoopCaptain.ShowCursors",1)!=0,
+            };
             steam=new SteamLobbyBridge();steam.JoinRequested+=JoinSteam;steam.Failed+=SteamFailed;
             try
             {
@@ -139,12 +159,12 @@ namespace CoopCaptain
                 // The suffix letter only exists in the game's changelog. When that file has been
                 // overwritten the assembly version is used, which stops at 0.8.7, so the comparison
                 // deliberately ignores the letter rather than warning on every launch.
-                if(!version.StartsWith("v0.8.8",StringComparison.Ordinal))
+                if(!version.StartsWith("v0.8.8",StringComparison.Ordinal)&&!version.StartsWith("v0.8.9",StringComparison.Ordinal))
                 {
                     var detected=version.Split('|')[0].Trim();
                     compatibilityWarning=Text.T(
-                        "Version du jeu non validée ("+detected+"). Version testée : 0.8.8. La connexion reste autorisée, mais des erreurs ou désynchronisations sont possibles.",
-                        "This game version has not been validated ("+detected+"). Tested against 0.8.8. You can still connect, but errors or desyncs are possible.");
+                        "Version du jeu non validée ("+detected+"). Version testée : 0.8.8 / 0.8.9. La connexion reste autorisée, mais des erreurs ou désynchronisations sont possibles.",
+                        "This game version has not been validated ("+detected+"). Tested against 0.8.8 / 0.8.9. You can still connect, but errors or desyncs are possible.");
                     Log.Warning("CoopFoundry: "+compatibilityWarning);
                 }
                 harmony=new Harmony(HarmonyId);
@@ -499,7 +519,7 @@ namespace CoopCaptain
                 else LogSession("Budget de pathfinding laissé au jeu : "
                     +$"SimUpdateInternal={simUpdate!=null}, updatePathFindingTasks={updateTasks!=null}, "
                     +$"MaxStepsPerUpdate={maxStepsPerUpdate!=null}.");
-                Log.Info($"CoopCaptain chargé. Adaptateur 0.8.8 ; {(pathFindingBudgetPinned?8:7)} points d'intégration installés.");
+                Log.Info($"CoopCaptain chargé. Adaptateur 0.8.8 / 0.8.9 ; {(pathFindingBudgetPinned?8:7)} points d'intégration installés.");
                 LogSession($"Budget de pathfinding figé : {pathFindingBudgetPinned}.");
                 LogSession($"Points d'intégration installés. Traductions demandées avant {before}, après {TranslationsRequested()}.");
                 // Written once per session, so that comparing two players' logs answers the question
@@ -561,6 +581,7 @@ namespace CoopCaptain
             steam?.Pump();
             steamSelfTest?.Pump();
             Session?.Pump();
+            Session?.PumpCursor(LocalPlayerName());
             UpdatePresence();
             if(lanScan!=null&&lanScan.IsCompleted)
             {
@@ -606,6 +627,7 @@ namespace CoopCaptain
             try
             {
                 EnsureStyles();
+                if(repaint)DrawRemoteCursors();
                 DrawNotice();
                 if(!visible)
                 {
@@ -775,14 +797,21 @@ namespace CoopCaptain
                     foreach(var peer in Session.Link.Peers)
                         GUILayout.Label(Text.T($"Joueur {peer.Id} — {peer.LatencyMs} ms",
                             $"Player {peer.Id} — {peer.LatencyMs} ms"),mutedStyle);
-                if(Session.Backlog>1)
+                if(Session.CatchingUp)
                     GUILayout.Label(Text.T($"Rattrapage en cours — {Session.Backlog} trame(s) de retard",
                         $"Catching up — {Session.Backlog} frame(s) behind"),warningStyle);
                 if(Session.Link?.LatencyMs>=0)GUILayout.Label(Text.T($"Latence {Session.Link.LatencyMs} ms   ↑ {Session.Link.BytesSent/1048576.0:F1} Mio   ↓ {Session.Link.BytesReceived/1048576.0:F1} Mio",$"Latency {Session.Link.LatencyMs} ms   ↑ {Session.Link.BytesSent/1048576.0:F1} MiB   ↓ {Session.Link.BytesReceived/1048576.0:F1} MiB"),mutedStyle);
+                bool showCursors=GUILayout.Toggle(Session.ShowCursors,Text.T("Afficher les curseurs des joueurs","Show player cursors"),toggleStyle);
+                if(showCursors!=Session.ShowCursors)
+                {
+                    Session.ShowCursors=showCursors;
+                    PlayerPrefs.SetInt("CoopCaptain.ShowCursors",showCursors?1:0);
+                    PlayerPrefs.Save();
+                }
                 if(!Session.Host&&Session.Running)
                     GUILayout.Label(Session.HostSpeedLimit>0
-                        ?Text.T($"Vitesse : les boutons du jeu marchent (jusqu'à ×{Session.HostSpeedLimit}), l'hôte l'applique pour tous.",
-                                $"Speed: the game's buttons work (up to ×{Session.HostSpeedLimit}); the host applies it for everyone.")
+                        ?Text.T($"Vitesse et pause : les boutons du jeu marchent (jusqu'à ×{Session.HostSpeedLimit}), l'hôte l'applique pour tous.",
+                                $"Speed & pause: the game's buttons work (up to ×{Session.HostSpeedLimit}); the host applies them for everyone.")
                         :Text.T("Vitesse et pause : seul l'hôte les règle.","Speed and pause: only the host sets them."),mutedStyle);
                 if(!string.IsNullOrEmpty(Session.LastDesyncSummary))GUILayout.Label(Session.LastDesyncSummary,warningStyle);
                 if(Session.MarkerIsFresh)
@@ -929,11 +958,11 @@ namespace CoopCaptain
                             "Room sealed at launch: nobody can join or come back."),mutedStyle);
                 GUILayout.Space(4);
                 playersChangeSpeed=GUILayout.Toggle(playersChangeSpeed,
-                    Text.T("  Laisser les autres joueurs changer la vitesse","  Let the other players change the speed"),toggleStyle);
+                    Text.T("  Laisser les autres joueurs gérer la vitesse et la pause","  Let the other players control speed and pause"),toggleStyle);
                 Session.PlayerSpeedLimit=playersChangeSpeed?3:0;
                 GUILayout.Label(playersChangeSpeed
-                    ?Text.T("Leurs boutons de vitesse (×1 à ×3) s'appliquent pour tous. La pause reste à vous.",
-                            "Their speed buttons (×1 to ×3) apply for everyone. Pausing stays yours.")
+                    ?Text.T("Leurs boutons de vitesse (×1 à ×3) et la pause s'appliquent pour tous (le menu Échap reste local).",
+                            "Their speed buttons (×1 to ×3) and pause apply for everyone (the Escape menu stays local).")
                     :Text.T("Vous seul réglez la vitesse et la pause.","Only you set the speed and pause."),mutedStyle);
                 GUILayout.Space(4);
                 bool smooth=GUILayout.Toggle(Session.SmoothPace,
@@ -1078,7 +1107,7 @@ namespace CoopCaptain
             InfoLine(Text.T("Version","Version"),ModVersion);
             InfoLine(Text.T("Auteur","Author"),"Knight-HD");
             InfoLine(Text.T("Testeur","Tester"),"Atomic");
-            InfoLine(Text.T("Jeu testé","Tested game"),"Captain of Industry 0.8.8");
+            InfoLine(Text.T("Jeu testé","Tested game"),"Captain of Industry 0.8.8 / 0.8.9");
             InfoLine(Text.T("Protocole réseau","Network protocol"),Wire.Protocol.ToString());
             Separator();
             GUILayout.Label(Text.T("VOTRE ÉQUIPEMENT","YOUR EQUIPMENT"),sectionStyle);
@@ -1201,6 +1230,123 @@ namespace CoopCaptain
             serverButtonStyle.padding=new RectOffset(10,10,4,4);
             smallStyle=new GUIStyle(mutedStyle){fontSize=13,wordWrap=true};
             smallStyle.margin=new RectOffset(12,4,0,6);
+            cursorNameStyle=new GUIStyle(GUI.skin.label)
+            {
+                fontSize=12,
+                fontStyle=UnityEngine.FontStyle.Bold,
+                wordWrap=false,
+                alignment=TextAnchor.MiddleLeft,
+                padding=new RectOffset(7,6,2,2),
+            };
+            cursorNameStyle.normal.textColor=Color.white;
+            cursorNameStyle.normal.background=UiTexture(new Color32(20,25,33,220));
+            cursorArrowTexture=BuildCursorArrowTexture();
+        }
+
+        static readonly Color[] CursorPalette=new[]
+        {
+            new Color(0.24f,0.82f,1.00f,1f), // 0: Host — sky cyan
+            new Color(1.00f,0.62f,0.18f,1f), // 1: Player 1 — warm orange
+            new Color(0.32f,0.92f,0.52f,1f), // 2: Player 2 — emerald
+            new Color(0.76f,0.52f,1.00f,1f), // 3: Player 3 — violet
+            new Color(1.00f,0.42f,0.54f,1f), // 4: Player 4 — coral
+            new Color(1.00f,0.90f,0.28f,1f), // 5: Player 5 — gold
+            new Color(0.98f,0.50f,0.86f,1f), // 6: Player 6 — pink
+            new Color(0.64f,0.96f,0.28f,1f), // 7: Player 7 — lime
+        };
+
+        string cachedPlayerName;
+        string LocalPlayerName()
+        {
+            if(!string.IsNullOrEmpty(cachedPlayerName))return cachedPlayerName;
+            try
+            {
+                if(SteamClient.IsValid&&!string.IsNullOrWhiteSpace(SteamClient.Name))
+                    return cachedPlayerName=SteamClient.Name.Trim();
+            }
+            catch{}
+            return Session!=null&&Session.Host?Text.T("Hôte","Host"):Text.T("Joueur","Player");
+        }
+
+        Texture2D BuildCursorArrowTexture()
+        {
+            // 20x20 classic pointer arrow with tip at top-left (0,0), dark outline and white fill
+            // so GUI.color tints the arrow cleanly per player.
+            const int w=20,h=20;
+            // Rows from top (y=0) to bottom (y=19): 'B'=black outline, 'W'=white fill, '.'=transparent
+            string[] rows=
+            {
+                "BB..................",
+                "BWB.................",
+                "BWWB................",
+                "BWWWB...............",
+                "BWWWWB..............",
+                "BWWWWWB.............",
+                "BWWWWWWB............",
+                "BWWWWWWWB...........",
+                "BWWWWWWWWB..........",
+                "BWWWWWWWWWB.........",
+                "BWWWWWWWWWWB........",
+                "BWWWWWWBBBBBB.......",
+                "BWWWBWWB............",
+                "BWWB.BWWB...........",
+                "BWB..BWWB...........",
+                "BB....BWWB..........",
+                "......BWWB..........",
+                ".......BB...........",
+                "....................",
+                "....................",
+            };
+            var tex=new Texture2D(w,h,TextureFormat.RGBA32,false){hideFlags=HideFlags.HideAndDontSave,filterMode=FilterMode.Point};
+            for(int row=0;row<h;row++)
+            {
+                int ty=h-1-row; // Texture2D y=0 is bottom
+                for(int col=0;col<w;col++)
+                {
+                    char c=rows[row][col];
+                    Color px=c=='W'?Color.white:(c=='B'?new Color(0.05f,0.07f,0.09f,0.95f):Color.clear);
+                    tex.SetPixel(col,ty,px);
+                }
+            }
+            tex.Apply();
+            uiTextures.Add(tex);
+            return tex;
+        }
+
+        void DrawRemoteCursors()
+        {
+            if(Session==null||!Session.ShowCursors||!Session.Running||cursorArrowTexture==null)return;
+            var cursors=Session.RemoteCursors;
+            if(cursors.Count==0)return;
+            var now=DateTime.UtcNow;
+            var prevColor=GUI.color;
+            foreach(var cursor in cursors)
+            {
+                if(!Session.TryProjectCursorToScreen(cursor,out float sx,out float sy))continue;
+                if(sx<-40||sy<-40||sx>Screen.width+40||sy>Screen.height+40)continue;
+                double age=(now-cursor.UpdatedAt).TotalSeconds;
+                double maxAge=Session.CursorLifetime.TotalSeconds;
+                float fade=age>maxAge-1.0?(float)Math.Max(0.0,maxAge-age):1f;
+                if(fade<=0.02f)continue;
+
+                var accent=CursorPalette[cursor.Owner%CursorPalette.Length];
+                accent.a=fade;
+                GUI.color=accent;
+                GUI.DrawTexture(new Rect(sx,sy,20f,20f),cursorArrowTexture);
+
+                var content=new GUIContent(cursor.Name);
+                var size=cursorNameStyle.CalcSize(content);
+                float lx=sx+16f,ly=sy+14f;
+                if(lx+size.x+6f>Screen.width)lx=sx-size.x-6f;
+                if(ly+size.y+4f>Screen.height)ly=sy-size.y-4f;
+
+                GUI.color=new Color(1f,1f,1f,fade);
+                GUI.Label(new Rect(lx,ly,size.x+4f,size.y),content,cursorNameStyle);
+                // Small colored accent bar on the left of the name badge
+                GUI.color=accent;
+                GUI.DrawTexture(new Rect(lx,ly,3f,size.y),Texture2D.whiteTexture);
+            }
+            GUI.color=prevColor;
         }
 
         /// <summary>
@@ -1311,6 +1457,7 @@ namespace CoopCaptain
             {
                 error="";
                 if(!int.TryParse(port,out int number)||number<1024||number>65535)throw new ArgumentException("Port attendu : 1024 à 65535.");
+                if(Session.Main==null)throw new InvalidOperationException(Text.T("Revenez au menu principal avant d'ouvrir une session.","Return to the main menu before opening a session."));
                 if(Session.Main.CurrentScene.HasValue&&Session.Main.CurrentScene.Value.GetType().Name!="MainMenuScene")
                     throw new InvalidOperationException("Ouvrez une session depuis le menu principal.");
                 fingerprint=ComputeFingerprint();token=ServerPassword.ToToken(password);
@@ -1366,6 +1513,7 @@ namespace CoopCaptain
             try
             {
                 error="";
+                if(Session.Main==null)throw new InvalidOperationException(Text.T("Revenez au menu principal avant d'ouvrir une session.","Return to the main menu before opening a session."));
                 if(Session.Main.CurrentScene.HasValue&&Session.Main.CurrentScene.Value.GetType().Name!="MainMenuScene")throw new InvalidOperationException("Ouvrez une session depuis le menu principal.");
                 fingerprint=ComputeFingerprint();token=Wire.NewToken();Session.OpenSteam(true,default(SteamId),token,save,fingerprint);
                 try{steam.CreateAndInvite(token,Session.MaxPlayers);}catch{Session.Dispose();throw;}
